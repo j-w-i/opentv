@@ -1,12 +1,16 @@
-import type { WorkflowJob } from '../../shared/types.ts';
+import type { ProviderKind, WorkflowJob } from '../../shared/types.ts';
 import { localH3Model } from '../providers/local-video-models.ts';
 
 export function isLocalOnlyDispatch(
   usedModel?: string,
   usedProviderId?: string,
   hasSubmission = false,
+  resolvedProviderKind?: ProviderKind | string,
 ): boolean {
   if (hasSubmission) return false;
+  if (resolvedProviderKind) {
+    return resolvedProviderKind === 'local-video';
+  }
   if (usedProviderId === 'local-video' || usedProviderId === 'local-minimax-h3') {
     return true;
   }
