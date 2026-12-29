@@ -1,0 +1,94 @@
+import type { CanvasDocument, ScriptShot } from '../../shared/types.ts';
+
+// Empty slots advance subtitle timing through clips without a corresponding shot.
+export type EditorShot = Partial<ScriptShot>;
+
+export function resolveEditorShots(
+  canvas: CanvasDocument,
+  connectedShots: ScriptShot[],
+  clipNodeIds: Array<string | undefined>,
+): EditorShot[] {
+  const clipIndex = new Map<string, number>();
+  clipNodeIds.forEach((id, index) => {
+    if (id && !clipIndex.has(id)) clipIndex.set(id, index);
+  });
+
+  // Only a direct editor edge supplies a position for a detached shot, and an
+  // explicitly visual-bound sibling always takes priority over a detached shot.
+  const hasVisual = (shot: ScriptShot) => Boolean(shot.videoNodeId || shot.imageNodeId);
+  const matched = new Map<number, ScriptShot>();
+  const bind = (shot: ScriptShot, position?: number) => {
+    const index = hasVisual(shot)
+      ? clipIndex.get(shot.videoNodeId ?? '') ?? clipIndex.get(shot.imageNodeId ?? '')
+      : position;
+    if (index !== undefined && index < clipNodeIds.length && !matched.has(index)) {
+      matched.set(index, shot);
+    }
+  };
+  if (connectedShots.length) {
+    const hasExplicitVisual = connectedShots.some(hasVisual);
+    for (const shot of connectedShots) {
+      if (hasVisual(shot)) bind(shot);
+    }
+    connectedShots.forEach((shot, position) => {
+      if (hasVisual(shot)) return;
+      if (shot.visualBindingDetached && hasExplicitVisual) return;
+      bind(shot, position);
+    });
+  } else {
+    const visualIds = new Set(canvas.nodes.filter(n => n.type === 'image' || n.type === 'video').map(n => n.id));
+    const children = new Map<string, string[]>();
+    for (const { source, target } of canvas.edges) {
+      if (!visualIds.has(target)) continue;
+      if (!children.has(source)) children.set(source, []);
+      children.get(source)!.push(target);
+    }
+
+    const inferred = new Map<number, ScriptShot | null>();
+    for (const node of canvas.nodes) {
+      if (node.type !== 'director' && node.type !== 'script' && node.type !== 'text') continue;
+      const shots = node.data.scriptShots;
+      if (!shots?.length) continue;
+      if (shots.some(shot => hasVisual(shot) || shot.visualBindingDetached)) {
+        for (const shot of shots) bind(shot);
+        continue;
+      }
+      const reachable = new Set([node.id]);
+      for (const id of reachable) {
+        for (const child of children.get(id) ?? []) reachable.add(child);
+      }
+      let position = 0;
+      clipNodeIds.forEach((id, index) => {
+        if (!id || !reachable.has(id)) return;
+        const shot = shots[position++];
+        // Never guess between two scripts that both feed this clip.
+        if (shot) inferred.set(index, inferred.has(index) ? null : shot);
+      });
+    }
+    for (const [index, shot] of inferred) {
+      if (shot && !matched.has(index)) matched.set(index, shot);
+    }
+  }
+  return matched.size ? clipNodeIds.map((_, i) => matched.get(i) ?? {}) : [];
+}
+
+export function omittedEditorVoiceovers(
+  canvas: CanvasDocument,
+  connectedShots: ScriptShot[],
+  matchedShots: EditorShot[],
+  audioNodeIdToClipIndex: ReadonlyMap<string, number>,
+): Set<string> {
+  const omitted = new Set<string>();
+  if (!matchedShots.length) return omitted;
+  const candidateShots = connectedShots.length
+    ? connectedShots
+    : canvas.nodes.flatMap(n =>
+      n.type === 'director' || n.type === 'script' || n.type === 'text' ? (n.data.scriptShots ?? []) : [],
+    );
+  for (const shot of candidateShots) {
+    if (shot.visualBindingDetached && shot.audioNodeId && !audioNodeIdToClipIndex.has(shot.audioNodeId)) {
+      omitted.add(shot.audioNodeId);
+    }
+  }
+  return omitted;
+}

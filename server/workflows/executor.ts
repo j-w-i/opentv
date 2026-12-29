@@ -15,6 +15,7 @@ import { toAssetRef } from '../projects/asset-paths.ts';
 import { GenerationTrace, generationStep } from '../generation-tracking.ts';
 import { markAssetAccessFailure } from '../media/asset-access.ts';
 import { isJobDispatched, isLocalOnlyDispatch, recordCancelledDispatched, summarizeWorkflowCancellation } from './cancellation.ts';
+import { omittedEditorVoiceovers, resolveEditorShots, type EditorShot } from './editor-shots.ts';
 import { localizeTemplateInputs } from './template-inputs.ts';
 import { isOpenDesignVideoTake } from '../../shared/video-take.ts';
 import { BRAND } from '../../shared/brand.ts';
@@ -195,68 +196,6 @@ function preserveShotNodeBindings(
   });
 }
 
-// Empty slots advance subtitle timing through clips without a corresponding shot.
-type EditorShot = Partial<ScriptShot>;
-
-function resolveEditorShots(
-  canvas: CanvasDocument,
-  connectedShots: ScriptShot[],
-  clipNodeIds: Array<string | undefined>,
-): EditorShot[] {
-  const clipIndex = new Map<string, number>();
-  clipNodeIds.forEach((id, index) => {
-    if (id && !clipIndex.has(id)) clipIndex.set(id, index);
-  });
-
-  // Only a direct editor edge supplies a position for a detached shot.
-  const hasVisual = (shot: ScriptShot) => shot.videoNodeId || shot.imageNodeId;
-  const matched = new Map<number, ScriptShot>();
-  const bind = (shot: ScriptShot, position?: number) => {
-    const index = hasVisual(shot)
-      ? clipIndex.get(shot.videoNodeId ?? '') ?? clipIndex.get(shot.imageNodeId ?? '')
-      : position;
-    if (index !== undefined && index < clipNodeIds.length && !matched.has(index)) {
-      matched.set(index, shot);
-    }
-  };
-  if (connectedShots.length) {
-    connectedShots.forEach(bind);
-  } else {
-    const visualIds = new Set(canvas.nodes.filter(n => n.type === 'image' || n.type === 'video').map(n => n.id));
-    const children = new Map<string, string[]>();
-    for (const { source, target } of canvas.edges) {
-      if (!visualIds.has(target)) continue;
-      if (!children.has(source)) children.set(source, []);
-      children.get(source)!.push(target);
-    }
-
-    const inferred = new Map<number, ScriptShot | null>();
-    for (const node of canvas.nodes) {
-      if (node.type !== 'director' && node.type !== 'script' && node.type !== 'text') continue;
-      const shots = node.data.scriptShots;
-      if (!shots?.length) continue;
-      if (shots.some(shot => hasVisual(shot) || shot.visualBindingDetached)) {
-        for (const shot of shots) bind(shot);
-        continue;
-      }
-      const reachable = new Set([node.id]);
-      for (const id of reachable) {
-        for (const child of children.get(id) ?? []) reachable.add(child);
-      }
-      let position = 0;
-      clipNodeIds.forEach((id, index) => {
-        if (!id || !reachable.has(id)) return;
-        const shot = shots[position++];
-        // Never guess between two scripts that both feed this clip.
-        if (shot) inferred.set(index, inferred.has(index) ? null : shot);
-      });
-    }
-    for (const [index, shot] of inferred) {
-      if (shot && !matched.has(index)) matched.set(index, shot);
-    }
-  }
-  return matched.size ? clipNodeIds.map((_, i) => matched.get(i) ?? {}) : [];
-}
 
 function extractJsonObject(raw: string): unknown {
   const trimmed = raw.trim();
@@ -1433,6 +1372,9 @@ export class WorkflowExecutor {
     shots.forEach((shot, index) => {
       if (shot.audioNodeId && index < clipsForTiming.length) audioNodeIdToClipIndex.set(shot.audioNodeId, index);
     });
+    const omittedVoiceovers = node.type === 'editor' && node.id !== 'adapt-editor'
+      ? omittedEditorVoiceovers(canvas, connectedShots, shots, audioNodeIdToClipIndex)
+      : new Set<string>();
 
     const rawAudioTracks: Array<{
       path: string;
@@ -1472,6 +1414,7 @@ export class WorkflowExecutor {
             : entry.ref.role === 'sfx' || audioMode === 'text-to-sfx'
               ? 'sfx'
               : 'voiceover');
+        if (role === 'voiceover' && omittedVoiceovers.has(entry.node.id)) continue;
         const clipIndex = audioNodeIdToClipIndex.get(entry.node.id);
         rawAudioTracks.push({
           path: abs,
