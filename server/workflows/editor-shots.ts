@@ -97,11 +97,24 @@ export function omittedEditorVoiceovers(
   return omitted;
 }
 
-// Sequential alignment advances a shared voice cursor. Sort only indexed voice slots,
-// leaving unindexed recordings, music and sound effects in their original places.
-export function orderIndexedVoiceovers<T extends { role?: string; clipIndex?: number }>(tracks: T[]): T[] {
-  const isIndexedVoice = (track: T) => track.role === 'voiceover' && track.clipIndex !== undefined;
-  const voices = tracks.filter(isIndexedVoice).sort((a, b) => a.clipIndex! - b.clipIndex!);
+// Sequential alignment advances a shared voice cursor. Order all voiceover tracks by
+// effective clip slot — keeping bound voiceovers on their clipIndex while assigning
+// standalone voiceovers to the earliest unclaimed clip slots in relative order — and
+// leave pre-timed tracks, music and sound effects in their original places.
+export function orderIndexedVoiceovers<T extends { role?: string; clipIndex?: number; startSec?: number }>(tracks: T[]): T[] {
+  const isVoice = (track: T) => track.role === 'voiceover' && track.startSec === undefined;
+  const voices = tracks.filter(isVoice);
+  if (voices.length < 2 || !voices.some(track => track.clipIndex !== undefined)) return tracks;
+  const claimed = new Set(voices.flatMap(track => (track.clipIndex !== undefined ? [track.clipIndex] : [])));
+  let nextOpen = 0;
+  const nextUnclaimedSlot = () => {
+    while (claimed.has(nextOpen)) nextOpen++;
+    return nextOpen++;
+  };
+  const ordered = voices
+    .map((track, order) => ({ track, order, slot: track.clipIndex ?? nextUnclaimedSlot() }))
+    .sort((a, b) => a.slot - b.slot || a.order - b.order)
+    .map(entry => entry.track);
   let nextVoice = 0;
-  return tracks.map(track => (isIndexedVoice(track) ? voices[nextVoice++] : track));
+  return tracks.map(track => (isVoice(track) ? ordered[nextVoice++] : track));
 }
