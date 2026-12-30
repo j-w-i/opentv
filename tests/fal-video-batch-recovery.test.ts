@@ -852,7 +852,7 @@ for (const batchCount of [2, 3, 4] as const) {
 }
 
 for (const failureMode of ['http-422', 'http-410', 'empty-output', 'expired-download'] as const) {
-  test(`permanently unavailable Fal result (${failureMode}) marks order failed and allows confirmed replacement after reopening`, async t => {
+  test(`unavailable Fal result (${failureMode}) after COMPLETED retains replay protection and allows confirmed replacement after reopening`, async t => {
     const { projectId, canvasId, nodeId, session, reopen } = await setupFalProject(t, 1);
     const queue = createMockFalQueue(t, {
       onResult: (record) => {
@@ -866,13 +866,20 @@ for (const failureMode of ['http-422', 'http-410', 'empty-output', 'expired-down
         ? new Response('expired', { status: 410 }) : undefined),
     });
 
-    await assert.rejects(session.executor.runNode(projectId, canvasId, nodeId));
+    const op = { guarded: true, idempotencyKey: `fal-unavail-${failureMode}` };
+    await assert.rejects(session.executor.runNode(projectId, canvasId, nodeId, op));
     assert.equal(queue.posts.length, 1);
 
     const reopened = await reopen();
     const firstOrder = (await reopened.store.getProject(projectId)).videoOrders![0];
-    assert.equal(firstOrder.status, 'failed');
+    assert.equal(firstOrder.status, 'succeeded');
 
+    // Retrying with original key or without confirmation must never submit a second paid video.
+    await assert.rejects(reopened.executor.runNode(projectId, canvasId, nodeId, op));
+    await assert.rejects(reopened.executor.runNode(projectId, canvasId, nodeId));
+    assert.equal(queue.posts.length, 1, 'retrying unavailable completed result without confirmation must stay at 1 POST');
+
+    // Explicit confirmed replacement succeeds (with changed settings) and blocks replaying old key.
     await reopened.store.updateNode(projectId, canvasId, nodeId, { data: { durationSec: 10, aspectRatio: '16:9' } });
     const replaced = await reopened.executor.runNode(projectId, canvasId, nodeId, {
       confirmedVideoOrderId: firstOrder.id,
@@ -880,6 +887,9 @@ for (const failureMode of ['http-422', 'http-410', 'empty-output', 'expired-down
     assert.equal(replaced.job.status, 'completed');
     assert.equal(replaced.node.data.outputAssets?.length, 1);
     assert.equal(queue.posts.length, 2);
+
+    await assert.rejects(reopened.executor.runNode(projectId, canvasId, nodeId, op), /already completed/i);
+    assert.equal(queue.posts.length, 2, 'replaying old key after confirmed replacement must issue 0 extra POSTs');
   });
 }
 
@@ -1043,4 +1053,114 @@ test('confirming replacement after changing settings on a 4-video Fal batch subm
   assert.equal(replaced.node.data.outputAssets?.length, 1);
   assert.equal(queue.posts.length, 2, 'confirmed replacement after settings change must submit only 1 replacement video');
 });
+
+test('recovering an intermediate item through Jobs keeps guarded key A protected after prompt edit while matching inputs still resume', async t => {
+  const { projectId, canvasId, nodeId, session, reopen } = await setupFalProject(t, 2);
+  let dropPoll = true;
+  const queue = createMockFalQueue(t, {
+    onStatus: (record) => (record.requestId === 'fal-req-1' && dropPoll ? (dropPoll = false, 'drop') : undefined),
+  });
+
+  const keyA = { guarded: true, idempotencyKey: 'fal-jobs-recover-key-a' };
+  await assert.rejects(session.executor.runNode(projectId, canvasId, nodeId, keyA), /fetch failed/);
+  assert.equal(queue.posts.length, 1);
+
+  const reopened = await reopen();
+  const order0 = (await reopened.store.getProject(projectId)).videoOrders![0];
+  const recovered = await reopened.executor.recoverVideoOrder(projectId, order0.id);
+  assert.equal(recovered.status, 'saved');
+  assert.equal(queue.posts.length, 1);
+
+  // Editing the prompt and retrying key A must NOT start a fresh batch.
+  await reopened.store.updateNode(projectId, canvasId, nodeId, { data: { prompt: 'edited prompt after jobs recovery' } });
+  await assert.rejects(reopened.executor.runNode(projectId, canvasId, nodeId, keyA), /already completed/i);
+  assert.equal(queue.posts.length, 1, 'changed prompt after Jobs recovery must produce 0 extra POSTs under key A');
+
+  // Matching inputs can still resume the missing item 1.
+  await reopened.store.updateNode(projectId, canvasId, nodeId, { data: { prompt: 'rainy neon alley' } });
+  const resumed = await reopened.executor.runNode(projectId, canvasId, nodeId, keyA);
+  assert.equal(resumed.job.status, 'completed');
+  assert.equal(resumed.node.data.outputAssets?.length, 2);
+  assert.equal(queue.posts.length, 2, 'matching inputs resume only missing item 1');
+});
+
+for (const batchCount of [1, 2] as const) {
+  test(`download HTTP 410 after COMPLETED (${batchCount}-video batch) retains replay protection and recovers via refreshed URL without extra paid POST`, async t => {
+    const { projectId, canvasId, nodeId, session, reopen } = await setupFalProject(t, batchCount);
+    const queue = createMockFalQueue(t, {
+      onDownload: (url) => (url.includes('clip-1.mp4') ? new Response('expired', { status: 410 }) : undefined),
+    });
+
+    const keyA = { guarded: true, idempotencyKey: `fal-dl410-refresh-${batchCount}` };
+    await assert.rejects(session.executor.runNode(projectId, canvasId, nodeId, keyA), /410/);
+    assert.equal(queue.posts.length, 1);
+
+    const reopened = await reopen();
+    const firstOrder = (await reopened.store.getProject(projectId)).videoOrders![0];
+    assert.equal(firstOrder.status, 'succeeded');
+
+    // Retrying with original key or unconfirmed keeps POSTs at 1.
+    await assert.rejects(reopened.executor.runNode(projectId, canvasId, nodeId, keyA), /410/);
+    await assert.rejects(reopened.executor.runNode(projectId, canvasId, nodeId), /410/);
+    assert.equal(queue.posts.length, 1);
+
+    // Refreshing the signed download URL recovers item 0 with 0 extra POSTs and finishes any remaining items.
+    queue.records.get('fal-req-1')!.videoUrl = `${mediaBaseUrl}/clip-1-refreshed.mp4`;
+    const recovered = await reopened.executor.runNode(projectId, canvasId, nodeId, keyA);
+    assert.equal(recovered.job.status, 'completed');
+    assert.equal(recovered.node.data.outputAssets?.length, batchCount);
+    assert.equal(queue.posts.length, batchCount, 'refreshed download URL must recover item 0 with 0 extra POSTs');
+  });
+}
+
+test('interrupted completion between releasing guard and writing key A digest repairs missing completion record on replay', async t => {
+  const { projectId, canvasId, nodeId, session, reopen } = await setupFalProject(t, 2);
+  let dropPoll = true;
+  const queue = createMockFalQueue(t, {
+    onStatus: (record) => (record.requestId === 'fal-req-1' && dropPoll ? (dropPoll = false, 'drop') : undefined),
+  });
+
+  const keyA = { guarded: true, idempotencyKey: 'fal-interrupted-done-a' };
+  const keyB = { guarded: true, idempotencyKey: 'fal-interrupted-done-b' };
+  await assert.rejects(session.executor.runNode(projectId, canvasId, nodeId, keyA), /fetch failed/);
+  assert.equal(queue.posts.length, 1);
+
+  const reopened = await reopen();
+  const completed = await reopened.executor.runNode(projectId, canvasId, nodeId, keyB);
+  assert.equal(completed.job.status, 'completed');
+  assert.equal(queue.posts.length, 2);
+
+  // Simulate storage failure that lost key A's .done file after key B finished the batch.
+  const proj = await reopened.store.getProject(projectId);
+  const digestA = proj.videoOrders!.find(o => o.fal?.index === 0)!.completionDigest!;
+  await rm(path.join(proj.rootDir, '.opentv-guard', canvasId, nodeId, `${digestA}.done`), { force: true });
+
+  await assert.rejects(reopened.executor.runNode(projectId, canvasId, nodeId, keyA), /already completed/i);
+  assert.equal(queue.posts.length, 2, 'replaying key A after missing .done must repair record and issue 0 extra POSTs');
+});
+
+for (const change of ['prompt', 'batchCount'] as const) {
+  test(`confirming replacement after lost mid-batch response with changed ${change} submits only 1 replacement video`, async t => {
+    const { projectId, canvasId, nodeId, session, reopen } = await setupFalProject(t, 4);
+    const queue = createMockFalQueue(t, {
+      onPost: (postNum) => (postNum === 2 ? 'drop' : undefined),
+    });
+
+    await assert.rejects(session.executor.runNode(projectId, canvasId, nodeId), /fetch failed/);
+    assert.equal(queue.posts.length, 2);
+
+    const reopened = await reopen();
+    const uncertain = (await reopened.store.getProject(projectId)).videoOrders!.find(o => o.status === 'pending')!;
+    await reopened.store.updateNode(projectId, canvasId, nodeId, {
+      data: change === 'prompt' ? { prompt: 'different mid-batch prompt' } : { batchCount: 3 },
+    });
+
+    const replaced = await reopened.executor.runNode(projectId, canvasId, nodeId, {
+      confirmedVideoOrderId: uncertain.id,
+    });
+    assert.equal(replaced.job.status, 'completed');
+    assert.equal(queue.posts.length, 3, `changing ${change} on confirmed replacement must submit only 1 replacement video`);
+  });
+}
+
 

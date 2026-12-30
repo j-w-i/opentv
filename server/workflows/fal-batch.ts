@@ -71,7 +71,7 @@ export function canContinueFal(
   );
 }
 
-export async function rememberFalDigests(p: ProjectMetadata, o: VideoOrder, r: ExecutionReceipt, jobId: string) {
+export async function rememberFalDigests(p: ProjectMetadata, o: VideoOrder, r: ExecutionReceipt, jobId: string, includeOwn = false) {
   const bId = o.fal?.batchId;
   if (!bId) return;
   const seen = new Set<string>();
@@ -79,7 +79,47 @@ export async function rememberFalDigests(p: ProjectMetadata, o: VideoOrder, r: E
     const d = x.completionDigest;
     if (d && !seen.has(d) && x.canvasId === o.canvasId && x.nodeId === o.nodeId && x.fal?.batchId === bId) {
       seen.add(d);
-      if (d !== r.completionDigest) await r.rememberDigest(d, jobId);
+      if (includeOwn || d !== r.completionDigest) await r.rememberDigest(d, jobId);
+    }
+  }
+}
+
+export async function settleFalCompletion(
+  getProject: () => Promise<ProjectMetadata>, videoOrder: VideoOrder | undefined, replacedFal: VideoOrder | undefined,
+  r: ExecutionReceipt, jobId: string,
+) {
+  if (!videoOrder?.fal && !replacedFal) return;
+  const latest = await getProject();
+  if (videoOrder?.fal) await rememberFalDigests(latest, videoOrder, r, jobId);
+  if (replacedFal) {
+    await r.finishRecovered(replacedFal.jobId ?? replacedFal.id, replacedFal.completionDigest);
+    await rememberFalDigests(latest, replacedFal, r, jobId, true);
+  }
+}
+
+export function falReplacementChanged(o: VideoOrder, prompt: string, count: number, inputsChanged: boolean): boolean {
+  return Boolean(o.status === 'succeeded' || inputsChanged || o.take.prompt !== prompt || (o.fal && o.fal.total !== count));
+}
+
+export async function checkFalBatchReplay(
+  p: ProjectMetadata, n: CanvasNode, cId: string, r: ExecutionReceipt, inputKey: string, prompt: string, count: number, sup?: VideoOrder,
+) {
+  const digest = r.completionDigest;
+  if (!digest) return;
+  const orders = p.videoOrders?.filter(o => o.canvasId === cId && o.nodeId === n.id && o.fal);
+  const owned = orders?.findLast(o => o.completionDigest === digest && o.status !== 'failed');
+  if (!owned?.fal) return;
+  const batch = orders!.filter(o => o.fal?.batchId === owned.fal!.batchId && !o.supersededBy);
+  const doneOrder = batch.findLast(o => o.status === 'saved' && o.fal!.index + 1 === o.fal!.total);
+  const ownerJob = doneOrder?.jobId ?? owned.jobId ?? owned.id;
+  if (owned.supersededBy || doneOrder) {
+    await rememberFalDigests(p, owned, r, ownerJob, true);
+    throw new Error(`Job ${ownerJob} already completed. Inspect the node output instead of repeating the request.`);
+  }
+  if (batch.some(o => o.status === 'saved')) {
+    const resume = falResumeState(p, n, cId, inputKey, prompt, count, sup);
+    if (!resume || resume.batchId !== owned.fal.batchId) {
+      throw new Error(`Job ${ownerJob} already completed. Inspect the node output instead of repeating the request.`);
     }
   }
 }

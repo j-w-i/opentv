@@ -272,31 +272,20 @@ export async function generateFalMedia(opts: {
   await opts.onCompleted?.();
   // Once completion is known, stopping the download cannot cancel generation.
   opts.signal?.throwIfAborted();
-  const urls = await fetchFalUrls(responseUrl, opts.apiKey, opts.modality, opts.signal, undefined, opts.onFailed);
+  const urls = await fetchFalUrls(responseUrl, opts.apiKey, opts.modality, opts.signal);
   return { urls, requestId: requestId || 'fal' };
 }
 
-const isPermFal = (s: number, dl = false) => s >= 400 && s < 500 && s !== 408 && s !== 429 && (dl || (s !== 401 && s !== 403));
-const errStatus = (e: unknown) => (typeof e === 'object' && e && 'status' in e && typeof e.status === 'number' ? e.status : undefined);
-
 async function fetchFalUrls(
-  u: URL, key: string, mod: Exclude<ModelModality, 'text'>, sig?: AbortSignal,
-  redir?: RequestRedirect, onFail?: (msg: string) => Promise<void>,
+  u: URL, key: string, mod: Exclude<ModelModality, 'text'>, sig?: AbortSignal, redir?: RequestRedirect,
 ): Promise<string[]> {
   const res = await falGet(u, key, sig, redir);
   if (!res.ok) {
     await res.body?.cancel().catch(() => {});
-    const msg = `fal result fetch HTTP ${res.status}`;
-    if (isPermFal(res.status)) { await onFail?.(msg); if (redir) return []; }
-    throw new Error(msg);
+    throw new Error(`fal result fetch HTTP ${res.status}`);
   }
   const urls = extractFalOutputs(await res.json(), mod);
-  if (!urls.length) {
-    const msg = 'fal completed without media output';
-    await onFail?.(msg);
-    if (redir) return [];
-    throw new Error(msg);
-  }
+  if (!urls.length) throw new Error('fal completed without media output');
   return urls;
 }
 
@@ -324,13 +313,8 @@ export async function generateFalVideoWithReceipts(o: {
     onCompleted: async () => { await emitAcc('succeeded'); },
     onFailed: async () => { await emitAcc('failed'); },
   });
-  try {
-    return { downloaded: await Promise.all(res.urls.map(u => downloadMediaOutput(u, { signal: o.signal }))), requestId: res.requestId };
-  } catch (e) {
-    const s = errStatus(e);
-    if (s !== undefined && isPermFal(s, true)) await emitAcc('failed');
-    throw e;
-  }
+  const downloaded = await Promise.all(res.urls.map(u => downloadMediaOutput(u, { signal: o.signal })));
+  return { downloaded, requestId: res.requestId };
 }
 
 export async function recoverFalVideo(
@@ -344,35 +328,26 @@ export async function recoverFalVideo(
       videoChannelHash(p.id, 'fal-video', base, p.apiKey) !== o.accountHash) throw new VideoRecoveryAccessError(403);
   const sUrl = trustedFalUrl(o.fal?.statusUrl, origin), rUrl = trustedFalUrl(o.fal?.responseUrl, origin);
   if (!sUrl || !rUrl) throw new VideoRecoveryAccessError(403);
-  const fail = (m: string) => update('failed', undefined, undefined, m);
   if (o.status !== 'succeeded') {
     sig?.throwIfAborted();
     const sr = await falGet(sUrl, p.apiKey, sig, 'error');
     if (!sr.ok) {
       await sr.body?.cancel().catch(() => {});
       if (sr.status >= 500 || sr.status === 429) return undefined;
-      const m = `fal status poll HTTP ${sr.status}`;
-      if (isPermFal(sr.status)) { await fail(m); return undefined; }
-      throw new Error(m);
+      throw new Error(`fal status poll HTTP ${sr.status}`);
     }
     const sj = (await sr.json()) as { status?: string; error?: unknown };
     if (sj.status === 'IN_QUEUE' || sj.status === 'IN_PROGRESS') return undefined;
     if (sj.status !== 'COMPLETED') throw new Error(`fal returned unexpected status: ${sj.status}`);
-    if (sj.error) { await fail(`fal generation failed: ${JSON.stringify(sj.error)}`); return undefined; }
+    if (sj.error) { await update('failed', undefined, undefined, `fal generation failed: ${JSON.stringify(sj.error)}`); return undefined; }
     await update('succeeded');
   }
   sig?.throwIfAborted();
-  const urls = await fetchFalUrls(rUrl, p.apiKey, 'video', sig, 'error', fail);
-  if (!urls.length) return undefined;
+  const urls = await fetchFalUrls(rUrl, p.apiKey, 'video', sig, 'error');
   const bufs: Buffer[] = [];
   for (const u of urls) {
     sig?.throwIfAborted();
-    try { bufs.push((await dl(u, { signal: sig })).buffer); }
-    catch (e) {
-      const s = errStatus(e);
-      if (s !== undefined && isPermFal(s, true)) { await fail(e instanceof Error ? e.message : String(e)); return undefined; }
-      throw e;
-    }
+    bufs.push((await dl(u, { signal: sig })).buffer);
   }
   return bufs.length === 1 ? bufs[0] : bufs;
 }
