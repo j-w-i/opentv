@@ -14,25 +14,23 @@ export function resolveEditorShots(
   });
 
   // Only a direct editor edge supplies a position for a detached shot, and an
-  // explicitly visual-bound sibling always takes priority over a detached shot.
+  // explicitly bound shot matching a selected clip takes priority over detached shots.
   const hasVisual = (shot: ScriptShot) => Boolean(shot.videoNodeId || shot.imageNodeId);
+  const explicitClipIndex = (shot: ScriptShot) =>
+    clipIndex.get(shot.videoNodeId ?? '') ?? clipIndex.get(shot.imageNodeId ?? '');
   const matched = new Map<number, ScriptShot>();
   const bind = (shot: ScriptShot, position?: number) => {
-    const index = hasVisual(shot)
-      ? clipIndex.get(shot.videoNodeId ?? '') ?? clipIndex.get(shot.imageNodeId ?? '')
-      : position;
+    const index = hasVisual(shot) ? explicitClipIndex(shot) : position;
     if (index !== undefined && index < clipNodeIds.length && !matched.has(index)) {
       matched.set(index, shot);
     }
   };
   if (connectedShots.length) {
-    const hasExplicitVisual = connectedShots.some(hasVisual);
-    for (const shot of connectedShots) {
-      if (hasVisual(shot)) bind(shot);
-    }
+    const hasMatchedVisual = connectedShots.some(
+      shot => hasVisual(shot) && explicitClipIndex(shot) !== undefined,
+    );
     connectedShots.forEach((shot, position) => {
-      if (hasVisual(shot)) return;
-      if (shot.visualBindingDetached && hasExplicitVisual) return;
+      if (!hasVisual(shot) && shot.visualBindingDetached && hasMatchedVisual) return;
       bind(shot, position);
     });
   } else {

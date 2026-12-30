@@ -1387,6 +1387,19 @@ export class WorkflowExecutor {
     for (const entry of audioAssets) {
       const displayLabel = entry.ref.name?.trim() || path.basename(entry.ref.relativePath);
       if (omittedAudio.has(entry.node.id)) continue;
+      const audioMode = normalizeAudioMode(
+        entry.node.data.mode,
+        entry.node.data.audioTrackKind,
+        entry.node.data.model,
+      );
+      const role: 'voiceover' | 'bgm' | 'sfx' =
+        entry.node.data.audioTrackKind ??
+        (entry.ref.role === 'bgm' || audioMode === 'text-to-music'
+          ? 'bgm'
+          : entry.ref.role === 'sfx' || audioMode === 'text-to-sfx'
+            ? 'sfx'
+            : 'voiceover');
+      if (role === 'voiceover' && omittedVoiceovers.has(entry.node.id)) continue;
       try {
         const abs = await resolveInputAsset(
           this.store, entry.ref.sourceProjectId || projectId, entry.ref.relativePath, canAccessProject,
@@ -1402,19 +1415,6 @@ export class WorkflowExecutor {
           continue;
         }
         rememberMeta(abs, entry.ref);
-        const audioMode = normalizeAudioMode(
-          entry.node.data.mode,
-          entry.node.data.audioTrackKind,
-          entry.node.data.model,
-        );
-        const role: 'voiceover' | 'bgm' | 'sfx' =
-          entry.node.data.audioTrackKind ??
-          (entry.ref.role === 'bgm' || audioMode === 'text-to-music'
-            ? 'bgm'
-            : entry.ref.role === 'sfx' || audioMode === 'text-to-sfx'
-              ? 'sfx'
-              : 'voiceover');
-        if (role === 'voiceover' && omittedVoiceovers.has(entry.node.id)) continue;
         const clipIndex = audioNodeIdToClipIndex.get(entry.node.id);
         rawAudioTracks.push({
           path: abs,

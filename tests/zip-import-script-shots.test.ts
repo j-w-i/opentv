@@ -363,3 +363,152 @@ test('#940: remapScriptShots detaches missing visual bindings while remapping pr
   assert.equal(s2.visualBindingDetached, true);
   assert.equal(s2.audioNodeId, undefined);
 });
+
+for (const variant of ['voiced-b', 'silent-b'] as const) {
+  test(`#940 regression (${variant}): direct script->editor keeps ordinary unbound shot A caption with A narration ahead of bound shot B`, async t => {
+    const { server, clipBytes, seedAsset, stitchCanvas } = await setupBundleFixture(t);
+    const { project, canvas } = await server.store.createProject({ name: `Unbound A ${variant}` });
+
+    const vid1 = await seedAsset(project.id, project.rootDir, 'assets/videos/v1.mp4', clipBytes, {
+      kind: 'video', name: 'v1.mp4', durationSec: 1,
+    });
+    const voiceADuration = variant === 'voiced-b' ? 1.1 : 0.4;
+    const voiceA = await seedAsset(project.id, project.rootDir, 'assets/audio/voiceA.wav', makeToneWav(400, voiceADuration), {
+      kind: 'audio', name: 'voiceA.wav', durationSec: voiceADuration, role: 'voiceover',
+    });
+    const voiceB = variant === 'voiced-b'
+      ? await seedAsset(project.id, project.rootDir, 'assets/audio/voiceB.wav', makeToneWav(600, 0.4), {
+          kind: 'audio', name: 'voiceB.wav', durationSec: 0.4, role: 'voiceover',
+        })
+      : undefined;
+
+    const shots: ScriptShot[] = [
+      { id: 'shot-a', index: 1, title: 'Shot A', scene: 'Unbound A', visualPrompt: 'A', durationSec: 1, dialogue: 'Caption A', audioNodeId: 'voice-a' },
+      {
+        id: 'shot-b', index: 2, title: 'Shot B', scene: 'Bound B', visualPrompt: 'B', durationSec: 1,
+        dialogue: 'Caption B', videoNodeId: 'vid-1', ...(voiceB ? { audioNodeId: 'voice-b' } : {}),
+      },
+    ];
+    const nodes: CanvasNode[] = [
+      { id: 'script', type: 'script', position: { x: 0, y: 0 }, data: { label: 'Script', nodeType: 'script', status: 'completed', scriptShots: shots } },
+      { id: 'vid-1', type: 'video', position: { x: 200, y: 0 }, data: { label: 'Video 1', nodeType: 'video', status: 'completed', outputAssets: [vid1] } },
+      { id: 'voice-a', type: 'audio', position: { x: 200, y: 150 }, data: { label: 'Voice A', nodeType: 'audio', status: 'completed', audioTrackKind: 'voiceover', outputAssets: [voiceA] } },
+      ...(voiceB ? [{ id: 'voice-b', type: 'audio' as const, position: { x: 200, y: 300 }, data: { label: 'Voice B', nodeType: 'audio' as const, status: 'completed' as const, audioTrackKind: 'voiceover' as const, outputAssets: [voiceB] } }] : []),
+      { id: 'editor', type: 'editor', position: { x: 500, y: 0 }, data: { label: 'Editor', nodeType: 'editor', status: 'idle', width: 160, height: 90, aspectRatio: '16:9' } },
+    ];
+    const edges: CanvasDocument['edges'] = [
+      { id: 'e-script', source: 'script', target: 'editor' },
+      { id: 'e-v1', source: 'vid-1', target: 'editor' },
+      { id: 'e-va', source: 'voice-a', target: 'editor' },
+      ...(voiceB ? [{ id: 'e-vb', source: 'voice-b', target: 'editor' }] : []),
+    ];
+    const saved = await server.store.updateCanvas(project.id, canvas.id, { nodes, edges });
+    const mp4 = await stitchCanvas(project.id, saved, { nodeId: 'editor' });
+    const { srt, pcm } = await inspectRenderedMp4(mp4);
+
+    assert.match(srt, /00:00:00,000 --> .*\r?\nCaption A/);
+    assert.doesNotMatch(srt, /Caption B/);
+    assert.equal(toneAudible(pcm, 0.1, 400), true, 'ordinary unbound A voice (400Hz) must play while A caption is shown');
+    assert.equal(toneAudible(pcm, 0.1, 600), false, 'B voice (600Hz) must not play over A at 0.1s');
+  });
+}
+
+test('#940 regression: direct script->editor partial export keeps detached A caption and voice when sibling B bound clip is outside selection', async t => {
+  const { server, clipBytes, seedAsset, stitchCanvas } = await setupBundleFixture(t);
+  const { project, canvas } = await server.store.createProject({ name: 'Partial Export Detached A' });
+
+  const vidSelected = await seedAsset(project.id, project.rootDir, 'assets/videos/selected.mp4', clipBytes, {
+    kind: 'video', name: 'selected.mp4', durationSec: 1,
+  });
+  const vidOutside = await seedAsset(project.id, project.rootDir, 'assets/videos/outside.mp4', clipBytes, {
+    kind: 'video', name: 'outside.mp4', durationSec: 1,
+  });
+  const voiceA = await seedAsset(project.id, project.rootDir, 'assets/audio/voiceA.wav', makeToneWav(400, 0.5), {
+    kind: 'audio', name: 'voiceA.wav', durationSec: 0.5, role: 'voiceover',
+  });
+
+  const shots: ScriptShot[] = [
+    { id: 'shot-a', index: 1, title: 'Shot A', scene: 'Detached A', visualPrompt: 'A', durationSec: 1, dialogue: 'Caption A', visualBindingDetached: true, audioNodeId: 'voice-a' },
+    { id: 'shot-b', index: 2, title: 'Shot B', scene: 'Outside B', visualPrompt: 'B', durationSec: 1, dialogue: 'Caption B', videoNodeId: 'vid-outside' },
+  ];
+  const nodes: CanvasNode[] = [
+    { id: 'script', type: 'script', position: { x: 0, y: 0 }, data: { label: 'Script', nodeType: 'script', status: 'completed', scriptShots: shots } },
+    { id: 'vid-selected', type: 'video', position: { x: 200, y: 0 }, data: { label: 'Selected Video', nodeType: 'video', status: 'completed', outputAssets: [vidSelected] } },
+    { id: 'vid-outside', type: 'video', position: { x: 200, y: 150 }, data: { label: 'Outside Video', nodeType: 'video', status: 'completed', outputAssets: [vidOutside] } },
+    { id: 'voice-a', type: 'audio', position: { x: 200, y: 300 }, data: { label: 'Voice A', nodeType: 'audio', status: 'completed', audioTrackKind: 'voiceover', outputAssets: [voiceA] } },
+    { id: 'editor', type: 'editor', position: { x: 500, y: 0 }, data: { label: 'Editor', nodeType: 'editor', status: 'idle', width: 160, height: 90, aspectRatio: '16:9' } },
+  ];
+  const edges: CanvasDocument['edges'] = [
+    { id: 'e-script', source: 'script', target: 'editor' },
+    { id: 'e-v-sel', source: 'vid-selected', target: 'editor' },
+    { id: 'e-va', source: 'voice-a', target: 'editor' },
+  ];
+  const saved = await server.store.updateCanvas(project.id, canvas.id, { nodes, edges });
+  const mp4 = await stitchCanvas(project.id, saved, { nodeId: 'editor' });
+  const { srt, pcm } = await inspectRenderedMp4(mp4);
+
+  assert.match(srt, /00:00:00,000 --> .*\r?\nCaption A/);
+  assert.doesNotMatch(srt, /Caption B/);
+  assert.equal(toneAudible(pcm, 0.1, 400), true, 'detached A voice (400Hz) must survive with its caption');
+});
+
+test('#940 regression: omitted detached voiceover with missing file does not block export, while missing included audio still fails validation', async t => {
+  const { server, clipBytes, seedAsset, stitchCanvas } = await setupBundleFixture(t);
+  const { project, canvas } = await server.store.createProject({ name: 'Missing Detached Audio' });
+
+  const vidB = await seedAsset(project.id, project.rootDir, 'assets/videos/vidB.mp4', clipBytes, {
+    kind: 'video', name: 'vidB.mp4', durationSec: 1,
+  });
+  const voiceB = await seedAsset(project.id, project.rootDir, 'assets/audio/voiceB.wav', makeToneWav(600, 0.4), {
+    kind: 'audio', name: 'voiceB.wav', durationSec: 0.4, role: 'voiceover',
+  });
+  const missingDetachedRef: AssetRef = {
+    id: 'missing-detached',
+    kind: 'audio',
+    name: 'missing-detached.wav',
+    relativePath: 'assets/audio/missing-detached.wav',
+    role: 'voiceover',
+    createdAt: '',
+  };
+
+  const shots: ScriptShot[] = [
+    { id: 'shot-a', index: 1, title: 'Shot A', scene: 'Detached A', visualPrompt: 'A', durationSec: 1, dialogue: 'Caption A', visualBindingDetached: true, audioNodeId: 'voice-a' },
+    { id: 'shot-b', index: 2, title: 'Shot B', scene: 'Bound B', visualPrompt: 'B', durationSec: 1, dialogue: 'Caption B', videoNodeId: 'vid-b', audioNodeId: 'voice-b' },
+  ];
+  const nodes: CanvasNode[] = [
+    { id: 'script', type: 'script', position: { x: 0, y: 0 }, data: { label: 'Script', nodeType: 'script', status: 'completed', scriptShots: shots } },
+    { id: 'vid-b', type: 'video', position: { x: 200, y: 0 }, data: { label: 'Video B', nodeType: 'video', status: 'completed', outputAssets: [vidB] } },
+    { id: 'voice-a', type: 'audio', position: { x: 200, y: 150 }, data: { label: 'Voice A', nodeType: 'audio', status: 'completed', audioTrackKind: 'voiceover', outputAssets: [missingDetachedRef] } },
+    { id: 'voice-b', type: 'audio', position: { x: 200, y: 300 }, data: { label: 'Voice B', nodeType: 'audio', status: 'completed', audioTrackKind: 'voiceover', outputAssets: [voiceB] } },
+    { id: 'editor', type: 'editor', position: { x: 500, y: 0 }, data: { label: 'Editor', nodeType: 'editor', status: 'idle', width: 160, height: 90, aspectRatio: '16:9' } },
+  ];
+  const edges: CanvasDocument['edges'] = [
+    { id: 'e-script', source: 'script', target: 'editor' },
+    { id: 'e-vb', source: 'vid-b', target: 'editor' },
+    { id: 'e-va', source: 'voice-a', target: 'editor' },
+    { id: 'e-vb-aud', source: 'voice-b', target: 'editor' },
+  ];
+  const saved = await server.store.updateCanvas(project.id, canvas.id, { nodes, edges });
+  const mp4 = await stitchCanvas(project.id, saved, { nodeId: 'editor' });
+  const { srt, pcm } = await inspectRenderedMp4(mp4);
+
+  assert.match(srt, /00:00:00,000 --> .*\r?\nCaption B/);
+  assert.doesNotMatch(srt, /Caption A/);
+  assert.equal(toneAudible(pcm, 0.1, 600), true, 'included B voice (600Hz) must still render');
+
+  // An included voiceover whose file is missing must still be caught by validation.
+  const voiceBNode = nodes.find(n => n.id === 'voice-b')!;
+  voiceBNode.data.outputAssets = [{
+    ...voiceB,
+    id: 'missing-included',
+    name: 'missing-included.wav',
+    relativePath: 'assets/audio/missing-included.wav',
+  }];
+  const brokenDoc = await server.store.updateCanvas(project.id, canvas.id, { nodes, edges });
+  const res = await server.app.request(`/api/projects/${project.id}/canvases/${brokenDoc.id}/stitch?wait=1`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ nodeId: 'editor', generateSrt: true, resolution: '720p' }),
+  });
+  assert.notEqual(res.status, 200, 'missing included audio must still fail export validation');
+});
