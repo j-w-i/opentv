@@ -830,3 +830,73 @@ for (const variant of [
     assert.equal(toneAudible(pcm, 2.55, 800), true, 'clip C tail must not be truncated');
   });
 }
+
+for (const directScript of [true, false]) {
+  test(`#940 regression (${directScript ? 'direct' : 'inferred'}): 2.3s standalone narration skips 1s clip A to land on 3s clip C so bound B stays aligned at 1s`, async t => {
+    const { server, clipBytes, seedAsset, stitchCanvas } = await setupBundleFixture(t);
+    const { project, canvas } = await server.store.createProject({ name: `Long Gap ${directScript}` });
+
+    const longClipFile = path.join(project.rootDir, 'long-clip-src.mp4');
+    await exec('ffmpeg', [
+      '-f', 'lavfi', '-i', 'color=c=green:s=160x90:d=3:r=24',
+      '-c:v', 'libx264', '-pix_fmt', 'yuv420p', longClipFile,
+    ]);
+    const longClipBytes = await readFile(longClipFile);
+
+    const vidA = await seedAsset(project.id, project.rootDir, 'assets/videos/va.mp4', clipBytes, {
+      kind: 'video', name: 'va.mp4', durationSec: 1,
+    });
+    const vidB = await seedAsset(project.id, project.rootDir, 'assets/videos/vb.mp4', clipBytes, {
+      kind: 'video', name: 'vb.mp4', durationSec: 1,
+    });
+    const vidC = await seedAsset(project.id, project.rootDir, 'assets/videos/vc.mp4', longClipBytes, {
+      kind: 'video', name: 'vc.mp4', durationSec: 3,
+    });
+    const voiceB = await seedAsset(project.id, project.rootDir, 'assets/audio/vb.wav', makeToneWav(600, 0.7), {
+      kind: 'audio', name: 'vb.wav', durationSec: 0.7, role: 'voiceover',
+    });
+    const longStandalone = await seedAsset(project.id, project.rootDir, 'assets/audio/long-standalone.wav', makeToneWav(400, 2.3), {
+      kind: 'audio', name: 'long-standalone.wav', durationSec: 2.3, role: 'voiceover',
+    });
+
+    const nodes: CanvasNode[] = [
+      {
+        id: 'script-1',
+        type: 'script',
+        position: { x: 0, y: 0 },
+        data: {
+          label: 'Bound B Script',
+          nodeType: 'script',
+          status: 'completed',
+          scriptShots: [
+            { id: 'sb', index: 1, title: 'Shot B', scene: 'B', visualPrompt: 'B', durationSec: 1, dialogue: 'Caption B', videoNodeId: 'vid-b', audioNodeId: 'aud-b' },
+          ],
+        },
+      },
+      { id: 'vid-a', type: 'video', position: { x: 100, y: 0 }, data: { label: 'Clip A', nodeType: 'video', status: 'completed', outputAssets: [vidA] } },
+      { id: 'vid-b', type: 'video', position: { x: 220, y: 0 }, data: { label: 'Clip B', nodeType: 'video', status: 'completed', outputAssets: [vidB] } },
+      { id: 'vid-c', type: 'video', position: { x: 340, y: 0 }, data: { label: 'Clip C', nodeType: 'video', status: 'completed', outputAssets: [vidC] } },
+      { id: 'aud-b', type: 'audio', position: { x: 100, y: 200 }, data: { label: 'Voice B', nodeType: 'audio', status: 'completed', audioTrackKind: 'voiceover', outputAssets: [voiceB] } },
+      { id: 'aud-standalone', type: 'audio', position: { x: 220, y: 200 }, data: { label: 'Long Standalone', nodeType: 'audio', status: 'completed', audioTrackKind: 'voiceover', outputAssets: [longStandalone] } },
+      { id: 'editor', type: 'editor', position: { x: 600, y: 0 }, data: { label: 'Editor', nodeType: 'editor', status: 'idle', width: 160, height: 90, aspectRatio: '16:9' } },
+    ];
+    const edges: CanvasDocument['edges'] = [
+      ...(directScript ? [{ id: 'e-s-ed', source: 'script-1', target: 'editor' }] : []),
+      { id: 'e-va-ed', source: 'vid-a', target: 'editor' },
+      { id: 'e-vb-ed', source: 'vid-b', target: 'editor' },
+      { id: 'e-vc-ed', source: 'vid-c', target: 'editor' },
+      { id: 'e-b-ed', source: 'aud-b', target: 'editor' },
+      { id: 'e-st-ed', source: 'aud-standalone', target: 'editor' },
+    ];
+
+    const updated = await server.store.updateCanvas(project.id, canvas.id, { nodes, edges });
+    const { srt, pcm } = await inspectRenderedMp4(await stitchCanvas(project.id, updated, { nodeId: 'editor' }));
+
+    assert.match(srt, /00:00:01,000 --> .*\r?\nCaption B/);
+    assert.equal(toneAudible(pcm, 0.2, 400), false, 'clip A must stay silent instead of delaying bound B');
+    assert.equal(toneAudible(pcm, 1.1, 600), true, 'bound B voice (600Hz) must play aligned with clip B at 1s');
+    assert.equal(toneAudible(pcm, 1.55, 600), true, 'bound B voice tail must play completely');
+    assert.equal(toneAudible(pcm, 2.1, 400), true, '2.3s standalone voice (400Hz) must start on clip C at 2s');
+    assert.equal(toneAudible(pcm, 4.15, 400), true, '2.3s standalone voice must play through to 4.3s without truncation');
+  });
+}

@@ -1,4 +1,8 @@
+import path from 'node:path';
 import type { CanvasDocument, ScriptShot } from '../../shared/types.ts';
+import { probeMedia, type StitchClipInput } from '../media/ffmpeg.ts';
+
+const IMAGE_EXTENSIONS = new Set(['.png', '.jpg', '.jpeg', '.webp', '.gif', '.avif', '.bmp']);
 
 // Empty slots advance subtitle timing through clips without a corresponding shot.
 export type EditorShot = Partial<ScriptShot>;
@@ -97,22 +101,90 @@ export function omittedEditorVoiceovers(
   return omitted;
 }
 
+async function clipTimeline(clips: StitchClipInput[]): Promise<number[]> {
+  const starts: number[] = [];
+  let cursor = 0;
+  for (const clip of clips) {
+    starts.push(Number(cursor.toFixed(3)));
+    let dur = clip.durationSec;
+    if (!dur || dur <= 0) {
+      const ext = path.extname(clip.path).toLowerCase();
+      if (IMAGE_EXTENSIONS.has(ext)) {
+        dur = 3;
+      } else {
+        try {
+          const probe = await probeMedia(clip.path);
+          dur = probe.durationSec > 0 ? probe.durationSec : 5;
+        } catch {
+          // fail-open: match alignSequentialAudioTracks 5s fallback when media probing fails
+          dur = 5;
+        }
+      }
+    }
+    if (clip.trimStartSec !== undefined && clip.trimEndSec !== undefined) {
+      dur = Math.max(0.2, clip.trimEndSec - clip.trimStartSec);
+    }
+    cursor += dur;
+  }
+  return starts;
+}
+
+async function voiceoverDurationSec(filePath: string): Promise<number> {
+  try {
+    const probe = await probeMedia(filePath);
+    return Math.max(0.5, probe.durationSec > 0 ? probe.durationSec : 3);
+  } catch {
+    // fail-open: match alignSequentialAudioTracks 3s fallback when media probing fails
+    return 3;
+  }
+}
+
 // Sequential alignment advances a shared voice cursor. Order all voiceover tracks by
 // effective clip slot — keeping bound voiceovers on their clipIndex while assigning
-// standalone voiceovers to the earliest unclaimed clip slots in relative order — and
-// leave pre-timed tracks, music and sound effects in their original places.
-export function orderIndexedVoiceovers<T extends { role?: string; clipIndex?: number; startSec?: number }>(tracks: T[]): T[] {
+// standalone voiceovers to the earliest unclaimed clip slot whose gap fits before the
+// next bound voiceover — and leave pre-timed tracks, music and sound effects in place.
+export async function orderIndexedVoiceovers<
+  T extends { path: string; role?: string; clipIndex?: number; startSec?: number },
+>(tracks: T[], clips: StitchClipInput[]): Promise<T[]> {
   const isVoice = (track: T) => track.role === 'voiceover' && track.startSec === undefined;
   const voices = tracks.filter(isVoice);
   if (voices.length < 2 || !voices.some(track => track.clipIndex !== undefined)) return tracks;
+  if (!voices.some(track => track.clipIndex === undefined)) {
+    const sorted = [...voices].sort((a, b) => a.clipIndex! - b.clipIndex!);
+    let nextVoice = 0;
+    return tracks.map(track => (isVoice(track) ? sorted[nextVoice++] : track));
+  }
+
+  const starts = await clipTimeline(clips);
   const claimed = new Set(voices.flatMap(track => (track.clipIndex !== undefined ? [track.clipIndex] : [])));
-  let nextOpen = 0;
-  const nextUnclaimedSlot = () => {
-    while (claimed.has(nextOpen)) nextOpen++;
-    return nextOpen++;
+  const boundSlots = [...claimed].sort((a, b) => a - b);
+  let minSlot = 0;
+
+  const chooseSlot = async (filePath: string): Promise<number> => {
+    const dur = await voiceoverDurationSec(filePath);
+    for (let slot = minSlot; ; slot++) {
+      if (claimed.has(slot)) continue;
+      const nextBound = boundSlots.find(idx => idx > slot);
+      if (nextBound === undefined) {
+        minSlot = slot + 1;
+        return slot;
+      }
+      const slotStart = starts[slot];
+      const nextBoundStart = starts[nextBound];
+      if (slotStart === undefined || nextBoundStart === undefined || slotStart + dur <= nextBoundStart + 1e-6) {
+        minSlot = slot + 1;
+        return slot;
+      }
+    }
   };
-  const ordered = voices
-    .map((track, order) => ({ track, order, slot: track.clipIndex ?? nextUnclaimedSlot() }))
+
+  const entries: Array<{ track: T; order: number; slot: number }> = [];
+  for (let order = 0; order < voices.length; order++) {
+    const track = voices[order];
+    const slot = track.clipIndex !== undefined ? track.clipIndex : await chooseSlot(track.path);
+    entries.push({ track, order, slot });
+  }
+  const ordered = entries
     .sort((a, b) => a.slot - b.slot || a.order - b.order)
     .map(entry => entry.track);
   let nextVoice = 0;
