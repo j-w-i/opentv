@@ -28,10 +28,10 @@ interface MockQueueRecord {
 }
 
 interface MockFalQueueOptions {
-  onPost?: (postNumber: number, record: MockQueueRecord) => Response | Promise<Response> | 'drop' | undefined;
-  onStatus?: (record: MockQueueRecord, callCount: number) => Response | Promise<Response> | 'drop' | undefined;
-  onResult?: (record: MockQueueRecord, callCount: number) => Response | Promise<Response> | 'drop' | undefined;
-  onDownload?: (url: string, callCount: number) => Response | Promise<Response> | 'drop' | undefined;
+  onPost?: (postNumber: number, record: MockQueueRecord) => Response | 'drop' | undefined | Promise<Response | 'drop' | undefined>;
+  onStatus?: (record: MockQueueRecord, callCount: number) => Response | 'drop' | undefined | Promise<Response | 'drop' | undefined>;
+  onResult?: (record: MockQueueRecord, callCount: number) => Response | 'drop' | undefined | Promise<Response | 'drop' | undefined>;
+  onDownload?: (url: string, callCount: number) => Response | 'drop' | undefined | Promise<Response | 'drop' | undefined>;
 }
 
 function createMockFalQueue(t: TestContext, handlers: MockFalQueueOptions = {}) {
@@ -68,7 +68,7 @@ function createMockFalQueue(t: TestContext, handlers: MockFalQueueOptions = {}) 
       posts.push(record);
       records.set(requestId, record);
 
-      const override = handlers.onPost?.(num, record);
+      const override = await handlers.onPost?.(num, record);
       if (override === 'drop') {
         throw new TypeError('fetch failed', { cause: Object.assign(new Error('socket hang up'), { code: 'ECONNRESET' }) });
       }
@@ -87,7 +87,7 @@ function createMockFalQueue(t: TestContext, handlers: MockFalQueueOptions = {}) 
       if (!record) return new Response('not found', { status: 404 });
       const count = (statusCounts.get(record.requestId) ?? 0) + 1;
       statusCounts.set(record.requestId, count);
-      const override = handlers.onStatus?.(record, count);
+      const override = await handlers.onStatus?.(record, count);
       if (override === 'drop') {
         throw new TypeError('fetch failed', { cause: Object.assign(new Error('connection reset'), { code: 'ECONNRESET' }) });
       }
@@ -101,7 +101,7 @@ function createMockFalQueue(t: TestContext, handlers: MockFalQueueOptions = {}) 
       if (!record) return new Response('not found', { status: 404 });
       const count = (resultCounts.get(record.requestId) ?? 0) + 1;
       resultCounts.set(record.requestId, count);
-      const override = handlers.onResult?.(record, count);
+      const override = await handlers.onResult?.(record, count);
       if (override === 'drop') {
         throw new TypeError('fetch failed', { cause: Object.assign(new Error('connection reset'), { code: 'ECONNRESET' }) });
       }
@@ -115,7 +115,7 @@ function createMockFalQueue(t: TestContext, handlers: MockFalQueueOptions = {}) 
     if (method === 'GET' && url.startsWith(mediaBaseUrl)) {
       const count = (downloadCounts.get(url) ?? 0) + 1;
       downloadCounts.set(url, count);
-      const override = handlers.onDownload?.(url, count);
+      const override = await handlers.onDownload?.(url, count);
       if (override === 'drop') {
         throw new TypeError('fetch failed', { cause: Object.assign(new Error('connection reset'), { code: 'ECONNRESET' }) });
       }
@@ -788,3 +788,259 @@ test('restoredVideoPatch restores resolution for upscale protocols while preserv
   assert.equal(falPatch.durationSec, undefined, 'fal-video preserves draft durationSec');
   assert.equal(falPatch.resolution, undefined, 'fal-video preserves draft resolution');
 });
+
+for (const batchCount of [2, 3, 4] as const) {
+  test(`guarded Fal batch of ${batchCount} recovered under another idempotencyKey blocks replaying the original key`, async t => {
+    const { projectId, canvasId, nodeId, session, reopen } = await setupFalProject(t, batchCount);
+    let dropPoll = true;
+    const queue = createMockFalQueue(t, {
+      onStatus: (record) => (record.requestId === 'fal-req-1' && dropPoll ? (dropPoll = false, 'drop') : undefined),
+    });
+
+    await assert.rejects(
+      session.executor.runNode(projectId, canvasId, nodeId, { guarded: true, idempotencyKey: `fal-key-a-${batchCount}` }),
+      /fetch failed/,
+    );
+    assert.equal(queue.posts.length, 1);
+
+    const reopened = await reopen();
+    const completed = await reopened.executor.runNode(projectId, canvasId, nodeId, {
+      guarded: true,
+      idempotencyKey: `fal-key-b-${batchCount}`,
+    });
+    assert.equal(completed.job.status, 'completed');
+    assert.equal(completed.node.data.outputAssets?.length, batchCount);
+    assert.equal(queue.posts.length, batchCount);
+
+    await assert.rejects(
+      reopened.executor.runNode(projectId, canvasId, nodeId, { guarded: true, idempotencyKey: `fal-key-a-${batchCount}` }),
+      /already completed/i,
+    );
+    assert.equal(queue.posts.length, batchCount, 'replaying key A after key B finished must issue 0 extra POSTs');
+  });
+
+  test(`editing prompt after interrupting penultimate item of guarded Fal batch (${batchCount}) preserves recovered take and blocks replaying original key`, async t => {
+    const { projectId, canvasId, nodeId, session, reopen } = await setupFalProject(t, batchCount);
+    const penultimateReq = `fal-req-${batchCount - 1}`;
+    let dropPoll = true;
+    const queue = createMockFalQueue(t, {
+      onStatus: (record) => (record.requestId === penultimateReq && dropPoll ? (dropPoll = false, 'drop') : undefined),
+    });
+
+    const keyA = { guarded: true, idempotencyKey: `fal-edit-key-a-${batchCount}` };
+    await assert.rejects(session.executor.runNode(projectId, canvasId, nodeId, keyA), /fetch failed/);
+    assert.equal(queue.posts.length, batchCount - 1);
+
+    const reopened = await reopen();
+    await reopened.store.updateNode(projectId, canvasId, nodeId, { data: { prompt: 'edited sunny desert highway' } });
+
+    const recovered = await reopened.executor.runNode(projectId, canvasId, nodeId, keyA);
+    assert.equal(recovered.job.status, 'completed');
+    assert.equal(queue.posts.length, batchCount - 1, 'edited prompt must not auto-continue or start a new batch');
+    assert.equal(recovered.node.data.takeHistory?.length, batchCount - 1);
+
+    await assert.rejects(reopened.executor.runNode(projectId, canvasId, nodeId, keyA), /already completed/i);
+    assert.equal(queue.posts.length, batchCount - 1, 'retrying original key after prompt edit must issue 0 extra POSTs');
+
+    const fresh = await reopened.executor.runNode(projectId, canvasId, nodeId, {
+      guarded: true,
+      idempotencyKey: `fal-edit-key-b-${batchCount}`,
+    });
+    assert.equal(fresh.job.status, 'completed');
+    assert.equal(fresh.node.data.outputAssets?.length, batchCount);
+  });
+}
+
+for (const failureMode of ['http-422', 'http-410', 'empty-output', 'expired-download'] as const) {
+  test(`permanently unavailable Fal result (${failureMode}) marks order failed and allows confirmed replacement after reopening`, async t => {
+    const { projectId, canvasId, nodeId, session, reopen } = await setupFalProject(t, 1);
+    const queue = createMockFalQueue(t, {
+      onResult: (record) => {
+        if (record.requestId !== 'fal-req-1') return undefined;
+        if (failureMode === 'http-422') return new Response('unprocessable', { status: 422 });
+        if (failureMode === 'http-410') return new Response('gone', { status: 410 });
+        if (failureMode === 'empty-output') return Response.json({ videos: [] });
+        return undefined;
+      },
+      onDownload: (url) => (failureMode === 'expired-download' && url.includes('clip-1')
+        ? new Response('expired', { status: 410 }) : undefined),
+    });
+
+    await assert.rejects(session.executor.runNode(projectId, canvasId, nodeId));
+    assert.equal(queue.posts.length, 1);
+
+    const reopened = await reopen();
+    const firstOrder = (await reopened.store.getProject(projectId)).videoOrders![0];
+    assert.equal(firstOrder.status, 'failed');
+
+    await reopened.store.updateNode(projectId, canvasId, nodeId, { data: { durationSec: 10, aspectRatio: '16:9' } });
+    const replaced = await reopened.executor.runNode(projectId, canvasId, nodeId, {
+      confirmedVideoOrderId: firstOrder.id,
+    });
+    assert.equal(replaced.job.status, 'completed');
+    assert.equal(replaced.node.data.outputAssets?.length, 1);
+    assert.equal(queue.posts.length, 2);
+  });
+}
+
+test('temporary HTTP 503 on Fal result fetch stays recoverable without submitting another paid video', async t => {
+  const { projectId, canvasId, nodeId, session, reopen } = await setupFalProject(t, 1);
+  let failOnce = true;
+  const queue = createMockFalQueue(t, {
+    onResult: (record) => (record.requestId === 'fal-req-1' && failOnce
+      ? (failOnce = false, new Response('service unavailable', { status: 503 })) : undefined),
+  });
+
+  await assert.rejects(session.executor.runNode(projectId, canvasId, nodeId), /503/);
+  assert.equal(queue.posts.length, 1);
+
+  const reopened = await reopen();
+  assert.equal((await reopened.store.getProject(projectId)).videoOrders![0].status, 'succeeded');
+
+  const recovered = await reopened.executor.runNode(projectId, canvasId, nodeId);
+  assert.equal(recovered.job.status, 'completed');
+  assert.equal(recovered.node.data.outputAssets?.length, 1);
+  assert.equal(queue.posts.length, 1, 'HTTP 503 recovery must reuse completed order with 0 extra POSTs');
+});
+
+test('EIO while writing saved status on intermediate take settles from local canvas assets even if remote returns HTTP 410', async t => {
+  const { projectId, canvasId, nodeId, session, reopen } = await setupFalProject(t, 2);
+  let expireFirst = false;
+  const queue = createMockFalQueue(t, {
+    onStatus: (record) => (expireFirst && record.requestId === 'fal-req-1' ? new Response('gone', { status: 410 }) : undefined),
+    onResult: (record) => (expireFirst && record.requestId === 'fal-req-1' ? new Response('gone', { status: 410 }) : undefined),
+  });
+
+  const realAddCost = session.store.addProjectCost.bind(session.store);
+  let failSavedOnce = true;
+  t.mock.method(session.store, 'addProjectCost', async (pid: string, delta: number, order?: { status?: string; fal?: { index: number } }) => {
+    if (failSavedOnce && order?.status === 'saved' && order.fal?.index === 0) {
+      failSavedOnce = false;
+      throw Object.assign(new Error('simulated EIO on saved status'), { code: 'EIO' });
+    }
+    return realAddCost(pid, delta, order as never);
+  });
+
+  await assert.rejects(session.executor.runNode(projectId, canvasId, nodeId), /simulated EIO/);
+  assert.equal(queue.posts.length, 1);
+  expireFirst = true;
+
+  const reopened = await reopen();
+  const callsBefore = queue.calls.length;
+  const completed = await reopened.executor.runNode(projectId, canvasId, nodeId);
+  assert.equal(completed.job.status, 'completed');
+  assert.equal(completed.node.data.outputAssets?.length, 2);
+  assert.equal(queue.posts.length, 2, 'must resume only missing item 1');
+  assert.equal(queue.calls.slice(callsBefore).some(c => c.includes('fal-req-1')), false, 'must not fetch expired remote item 0');
+});
+
+test('EIO while writing saved status on final take of 4-video batch settles all 4 local assets even if remote returns HTTP 410', async t => {
+  const { projectId, canvasId, nodeId, session, reopen } = await setupFalProject(t, 4);
+  let expireAll = false;
+  const queue = createMockFalQueue(t, {
+    onStatus: () => (expireAll ? new Response('gone', { status: 410 }) : undefined),
+    onResult: () => (expireAll ? new Response('gone', { status: 410 }) : undefined),
+  });
+
+  const realAddCost = session.store.addProjectCost.bind(session.store);
+  let failFinalSaved = true;
+  t.mock.method(session.store, 'addProjectCost', async (pid: string, delta: number, order?: { status?: string; fal?: { index: number } }) => {
+    if (failFinalSaved && order?.status === 'saved' && order.fal?.index === 3) {
+      failFinalSaved = false;
+      throw Object.assign(new Error('simulated EIO on final saved status'), { code: 'EIO' });
+    }
+    return realAddCost(pid, delta, order as never);
+  });
+
+  await assert.rejects(session.executor.runNode(projectId, canvasId, nodeId), /simulated EIO/);
+  assert.equal(queue.posts.length, 4);
+  expireAll = true;
+
+  const reopened = await reopen();
+  const callsBefore = queue.calls.length;
+  const settled = await reopened.executor.runNode(projectId, canvasId, nodeId);
+  assert.equal(settled.job.status, 'completed');
+  assert.equal(settled.node.data.outputAssets?.length, 4);
+  assert.equal(queue.posts.length, 4, 'must issue 0 extra POSTs when all 4 videos are already saved locally');
+  assert.equal(queue.calls.length, callsBefore, 'must not make any remote fetches when settling locally attached final take');
+});
+
+test('looking up saved first take while second item polls does not release or break guarded Fal batch receipt', async t => {
+  const { projectId, canvasId, nodeId, session } = await setupFalProject(t, 2);
+  let releaseSecondPoll!: () => void;
+  let secondPollStarted!: () => void;
+  const secondPollReady = new Promise<void>(resolve => { secondPollStarted = resolve; });
+  const secondPollGate = new Promise<void>(resolve => { releaseSecondPoll = resolve; });
+
+  const queue = createMockFalQueue(t, {
+    onStatus: async (record) => {
+      if (record.requestId === 'fal-req-2') {
+        secondPollStarted();
+        await secondPollGate;
+      }
+      return undefined;
+    },
+  });
+
+  const runPromise = session.executor.runNode(projectId, canvasId, nodeId, {
+    guarded: true,
+    idempotencyKey: 'fal-lookup-inflight-key',
+  });
+  await secondPollReady;
+
+  const order0 = (await session.store.getProject(projectId)).videoOrders!.find(o => o.fal?.index === 0)!;
+  assert.equal(order0.status, 'saved');
+  const lookup = await session.executor.recoverVideoOrder(projectId, order0.id);
+  assert.equal(lookup.status, 'saved');
+
+  releaseSecondPoll();
+  const completed = await runPromise;
+  assert.equal(completed.job.status, 'completed');
+  assert.equal(completed.node.data.outputAssets?.length, 2);
+  assert.equal(queue.posts.length, 2);
+});
+
+test('looking up saved first take after interrupting second item keeps guarded Fal batch resumable', async t => {
+  const { projectId, canvasId, nodeId, session, reopen } = await setupFalProject(t, 2);
+  let dropSecond = true;
+  const queue = createMockFalQueue(t, {
+    onStatus: (record) => (record.requestId === 'fal-req-2' && dropSecond ? (dropSecond = false, 'drop') : undefined),
+  });
+
+  const opts = { guarded: true, idempotencyKey: 'fal-lookup-interrupted-key' };
+  await assert.rejects(session.executor.runNode(projectId, canvasId, nodeId, opts), /fetch failed/);
+  assert.equal(queue.posts.length, 2);
+
+  const reopened = await reopen();
+  const order0 = (await reopened.store.getProject(projectId)).videoOrders!.find(o => o.fal?.index === 0)!;
+  assert.equal(order0.status, 'saved');
+  const lookup = await reopened.executor.recoverVideoOrder(projectId, order0.id);
+  assert.equal(lookup.status, 'saved');
+
+  const resumed = await reopened.executor.runNode(projectId, canvasId, nodeId, opts);
+  assert.equal(resumed.job.status, 'completed');
+  assert.equal(resumed.node.data.outputAssets?.length, 2);
+  assert.equal(queue.posts.length, 2);
+});
+
+test('confirming replacement after changing settings on a 4-video Fal batch submits only 1 replacement video', async t => {
+  const { projectId, canvasId, nodeId, session, reopen } = await setupFalProject(t, 4);
+  const queue = createMockFalQueue(t, {
+    onPost: (postNum) => (postNum === 1 ? 'drop' : undefined),
+  });
+
+  await assert.rejects(session.executor.runNode(projectId, canvasId, nodeId), /fetch failed/);
+  assert.equal(queue.posts.length, 1);
+
+  const reopened = await reopen();
+  const uncertainOrder = (await reopened.store.getProject(projectId)).videoOrders![0];
+  await reopened.store.updateNode(projectId, canvasId, nodeId, { data: { durationSec: 10, aspectRatio: '16:9' } });
+
+  const replaced = await reopened.executor.runNode(projectId, canvasId, nodeId, {
+    confirmedVideoOrderId: uncertainOrder.id,
+  });
+  assert.equal(replaced.job.status, 'completed');
+  assert.equal(replaced.node.data.outputAssets?.length, 1);
+  assert.equal(queue.posts.length, 2, 'confirmed replacement after settings change must submit only 1 replacement video');
+});
+

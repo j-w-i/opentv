@@ -153,11 +153,11 @@ export async function loadVideoResult(store: ProjectStore, projectId: string, or
       throw new VideoPendingError('', 'needs_reconciliation', { orderId: order.id, nodeId });
     } else if (!manual || !store.mediaBatches) throw new NodeValidationError('Check the original video submission before retrying.');
   }
-  if (order.batch && (order.status === 'succeeded' || order.status === 'saved')) {
+  if ((order.batch && (order.status === 'succeeded' || order.status === 'saved')) || order.fal) {
     const canvas = await store.getCanvas(projectId, canvasId);
     const attached = canvas.nodes.find(n => n.id === nodeId)?.data.takeHistory?.find(t => t.id === order.take.id);
     if (attached?.outputAssets?.length) return { attached };
-    if (order.status === 'saved') throw new NodeValidationError('Check the saved video in project assets.');
+    if (order.batch && order.status === 'saved') throw new NodeValidationError('Check the saved video in project assets.');
   }
   let failureMessage: string | undefined;
   const recovered = await recover(order, async (status, cost, upscaleNeedsReview, message) => {

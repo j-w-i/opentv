@@ -3026,8 +3026,7 @@ export class ProviderService {
         extraParams: req.extraParams, baseUrl: provider.baseUrl, signal: req.signal,
         beforeDispatch, onReceipt: req.onReceipt, onDispatchRejected: req.onDispatchRejected,
       });
-      const downloaded = await Promise.all(res.urls.map((u) => downloadMediaOutput(u, { signal: req.signal })));
-      const outputs = await saveOutputIfRequested(downloaded, req.saveToPath);
+      const outputs = await saveOutputIfRequested(res.downloaded, req.saveToPath);
       return { modelId: model.id, providerId: provider.id, predictionId: res.requestId, estimatedCostUsd: 0, outputs };
     }
 
