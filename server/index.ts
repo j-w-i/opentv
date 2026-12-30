@@ -1735,6 +1735,7 @@ export async function createServer(
       let canvas = await store.getCanvas(projectId, canvasId);
 
       const timeline = body.timeline;
+      const effectiveKeepClipAudio = timeline?.keepClipAudio ?? body.keepClipAudio ?? true;
       let absAudios: StitchAudioInput[] = [];
       let editorSettings: ReturnType<typeof editorRenderSettings> | undefined;
       const useEditorCaptions = body.burnSubtitles !== false && timeline?.burnSubtitles !== false;
@@ -1772,7 +1773,7 @@ export async function createServer(
         }
       } else if (plan.scope === 'connected') {
         const resolved = await executor.resolveEditorStitchInputs(
-          project, canvas, body.nodeId!, signal, id => canReadProject(c, id),
+          project, canvas, body.nodeId!, signal, id => canReadProject(c, id), effectiveKeepClipAudio,
         );
         editorSettings = editorRenderSettings(resolved.editorNode.data, project.aspectRatio);
         absClips.push(...resolved.clips);
@@ -1781,7 +1782,7 @@ export async function createServer(
         // Explicit subtitle inputs (including an empty list) replace automatic editor captions.
         if (useEditorCaptions && body.generateSrt !== false
           && resolvedSrt === undefined && subtitleCues === undefined && resolved.shots.length) {
-          resolvedSrt = await buildEditorSrt(resolved.shots, absClips, signal, sourceProbes);
+          resolvedSrt = await buildEditorSrt(resolved.shots, absClips, signal, sourceProbes, effectiveKeepClipAudio);
         }
       } else {
         const clipRelPaths = plan.paths;
@@ -1827,6 +1828,7 @@ export async function createServer(
           absClips,
           rawAudios.map(track => indexedVoice(track) ? voices[nextVoice++] : track),
           signal,
+          effectiveKeepClipAudio,
         );
       }
 
@@ -1842,7 +1844,6 @@ export async function createServer(
           ? editorSettings
           : dimensionsForAspectRatio(effectiveAspectRatio);
       const effectiveFps = timeline?.fps ?? body.fps ?? editorSettings?.fps ?? 24;
-      const effectiveKeepClipAudio = timeline?.keepClipAudio ?? body.keepClipAudio ?? true;
 
       const outName = body.outputName?.trim()
         ? body.outputName.trim().endsWith('.mp4')
@@ -1861,7 +1862,7 @@ export async function createServer(
         resolvedSrt = buildSrtFromCues(subtitleCues);
       }
       if (!resolvedSrt && storyboardShots.length) {
-        resolvedSrt = await buildEditorSrt(storyboardShots, absClips, signal, sourceProbes);
+        resolvedSrt = await buildEditorSrt(storyboardShots, absClips, signal, sourceProbes, effectiveKeepClipAudio);
       }
 
       const jobId = submittedId ?? `stitch-${randomUUID()}`;

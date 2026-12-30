@@ -1016,6 +1016,7 @@ export class WorkflowExecutor {
     signal?: AbortSignal,
     model?: ModelDescriptor,
     branch?: BranchPreflight,
+    keepClipAudioOverride?: boolean,
   ): Promise<{
     promptParts: string[];
     shots: EditorShot[];
@@ -1412,11 +1413,14 @@ export class WorkflowExecutor {
       }
     }
 
+    const effectiveKeepClipAudio = keepClipAudioOverride ?? node.data.keepClipAudio ?? true;
     const alignedAudioTracks =
       rawAudioTracks.length > 0 && !plannedUpstreamNodeIds && canonicalizeVideoMode(node.data.mode) !== 'reference-to-video'
         ? await ffmpegMedia.alignSequentialAudioTracks(
             clipsForTiming,
-            await orderIndexedVoiceovers(rawAudioTracks, clipsForTiming),
+            await orderIndexedVoiceovers(rawAudioTracks, clipsForTiming, effectiveKeepClipAudio),
+            signal,
+            effectiveKeepClipAudio,
           )
         : rawAudioTracks;
     const audioTracks = [...alignedAudioTracks, ...plannedAudioTracks];
@@ -1461,6 +1465,7 @@ export class WorkflowExecutor {
     editorNodeId: string,
     signal?: AbortSignal,
     canAccessProject?: ProjectAccess,
+    keepClipAudio?: boolean,
   ): Promise<{
     editorNode: CanvasNode;
     clips: Array<{ path: string; durationSec?: number }>;
@@ -1477,7 +1482,17 @@ export class WorkflowExecutor {
     if (!editorNode) {
       throw new NodeValidationError(`Node not found: ${editorNodeId}`);
     }
-    const upstream = await this.collectUpstreamInputs(project, canvas, editorNode, undefined, canAccessProject, signal);
+    const upstream = await this.collectUpstreamInputs(
+      project,
+      canvas,
+      editorNode,
+      undefined,
+      canAccessProject,
+      signal,
+      undefined,
+      undefined,
+      keepClipAudio,
+    );
     if (upstream.unreadyUpstreamVideoNodes.length > 0) {
       const labels = upstream.unreadyUpstreamVideoNodes.map((u) => `「${u.label}」`).join('、');
       throw new NodeValidationError(
@@ -2814,7 +2829,13 @@ export class WorkflowExecutor {
         const sourceProbes = new Map<string, MediaProbeResult>();
         const subtitlesSrt =
           upstream.shots.length > 0
-            ? await buildEditorSrt(upstream.shots, clips, controller.signal, sourceProbes)
+            ? await buildEditorSrt(
+                upstream.shots,
+                clips,
+                controller.signal,
+                sourceProbes,
+                effectiveNode.data.keepClipAudio ?? true,
+              )
             : undefined;
 
         const stitched = await ffmpegMedia.stitchClips({

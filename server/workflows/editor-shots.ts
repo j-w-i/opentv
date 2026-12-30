@@ -101,13 +101,17 @@ export function omittedEditorVoiceovers(
 
 async function clipTimeline(
   clips: StitchClipInput[],
+  keepClipAudio = true,
 ): Promise<{ starts: number[]; ends: number[]; totalSec: number } | null> {
   const starts: number[] = [];
   const ends: number[] = [];
   let cursor = 0;
   for (const clip of clips) {
     starts.push(Number(cursor.toFixed(3)));
-    const dur = await resolveClipPlaybackDurationSec(clip, probeMedia, { requireVideoProbe: true });
+    const dur = await resolveClipPlaybackDurationSec(clip, probeMedia, {
+      requireVideoProbe: true,
+      keepClipAudio,
+    });
     if (dur === null) return null;
     cursor += dur;
     ends.push(Number(cursor.toFixed(3)));
@@ -256,7 +260,7 @@ function compareMetrics<T>(a: ScheduleMetrics<T>, b: ScheduleMetrics<T>): number
 // worsening any global or per-line bound-dialogue or truncation metric.
 export async function orderIndexedVoiceovers<
   T extends { path: string; role?: string; clipIndex?: number; startSec?: number },
->(tracks: T[], clips: StitchClipInput[]): Promise<T[]> {
+>(tracks: T[], clips: StitchClipInput[], keepClipAudio = true): Promise<T[]> {
   const isVoice = (track: T) => track.role === 'voiceover' && track.startSec === undefined;
   const voices = tracks.filter(isVoice);
   if (voices.length < 2 || !voices.some(track => track.clipIndex !== undefined)) return tracks;
@@ -273,7 +277,7 @@ export async function orderIndexedVoiceovers<
     return tracks.map(track => (isVoice(track) ? baseline[nextVoice++] : track));
   }
 
-  const timeline = await clipTimeline(clips);
+  const timeline = await clipTimeline(clips, keepClipAudio);
   if (!timeline) {
     let nextVoice = 0;
     return tracks.map(track => (isVoice(track) ? baseline[nextVoice++] : track));
@@ -322,7 +326,9 @@ export async function orderIndexedVoiceovers<
 
   const finalVoices = bestOrder.map(track => {
     const startSec = bestMetrics.scheduledStarts.get(track);
-    return startSec !== undefined ? { ...track, startSec } : track;
+    if (startSec === undefined) return track;
+    const scheduledEndSec = Number((startSec + Math.max(0.5, rawDurs.get(track) ?? 3)).toFixed(3));
+    return { ...track, startSec, scheduledEndSec };
   });
   let nextVoice = 0;
   return tracks.map(track => (isVoice(track) ? finalVoices[nextVoice++] : track));

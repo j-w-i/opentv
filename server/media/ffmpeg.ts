@@ -37,6 +37,8 @@ export interface MediaProbeResult {
   /** The container can outlast the picture (for example, a longer audio track). */
   videoDurationSec?: number;
   videoStartSec?: number; // relative to the start of the file
+  /** Duration of the primary selected audio stream (`0:a:0`), excluding unused secondary audio tracks. */
+  audioDurationSec?: number;
   rotation?: number;
   width: number;
   height: number;
@@ -68,6 +70,8 @@ export interface StitchAudioInput {
   path: string;
   role?: 'voiceover' | 'bgm' | 'sfx';
   startSec?: number;
+  /** Internal end time carried from orderIndexedVoiceovers so extra SFX keep their fallback cursor. */
+  scheduledEndSec?: number;
   clipIndex?: number;
   volume?: number;
   loop?: boolean;
@@ -176,6 +180,7 @@ export async function buildEditorSrt(
   clips: StitchClipInput[],
   signal?: AbortSignal,
   sourceProbes = new Map<string, MediaProbeResult>(),
+  keepClipAudio = true,
 ): Promise<string> {
   const durations: number[] = [];
   for (const [index, clip] of clips.entries()) {
@@ -195,8 +200,11 @@ export async function buildEditorSrt(
           signal?.throwIfAborted();
         }
       }
-      const measured = probe?.videoDurationSec ?? probe?.durationSec;
-      if (probe && measured && measured > 0) {
+      const videoDur = probe?.videoDurationSec ?? probe?.durationSec;
+      const useOriginalAudio = keepClipAudio && Boolean(probe?.hasAudio) && clip.muted !== true;
+      const audioDur = useOriginalAudio ? (probe?.audioDurationSec ?? probe?.durationSec) : 0;
+      const measured = Math.max(videoDur && videoDur > 0 ? videoDur : 0, audioDur && audioDur > 0 ? audioDur : 0);
+      if (probe && measured > 0) {
         sourceProbes.set(file, probe);
         durations.push(measured);
       } else {
@@ -309,11 +317,13 @@ export async function probeMedia(filePath: string, signal?: AbortSignal, allowed
     : 0;
 
   const videoDurationSec = Number(videoStream?.duration);
+  const audioDurationSec = Number(audioStream?.duration);
   const rotation = videoStream?.side_data_list?.find(item => Number.isFinite(item.rotation))?.rotation;
   return {
     durationSec,
     ...(Number.isFinite(videoDurationSec) && videoDurationSec > 0 ? { videoDurationSec,
       videoStartSec: Number(videoStream?.start_time) - Number(parsed.format?.start_time) || 0 } : {}),
+    ...(Number.isFinite(audioDurationSec) && audioDurationSec > 0 ? { audioDurationSec } : {}),
     ...(rotation && { rotation }),
     width: videoStream?.width ?? 0, height: videoStream?.height ?? 0,
     hasAudio: Boolean(audioStream), hasVideo: Boolean(videoStream),
@@ -626,9 +636,11 @@ export async function stitchClips(options: StitchOptions): Promise<StitchResult>
       const requested = trimSourceDur !== undefined ? trimSourceDur / speed
         : clip.durationSec && clip.durationSec > 0 ? clip.durationSec : undefined;
       const useOriginalAudio = keepClipAudio && probe.hasAudio && clip.muted !== true;
+      const videoEnd = (probe.videoDurationSec ?? probe.durationSec) + (probe.videoStartSec ?? 0);
       // A trim can keep sound past the last frame, which then stays on screen. Transitions cut at the picture.
-      const end = trimSourceDur !== undefined && useOriginalAudio && !hasTransitions ? probe.durationSec
-        : (probe.videoDurationSec ?? probe.durationSec) + (probe.videoStartSec ?? 0);
+      const end = trimSourceDur !== undefined && useOriginalAudio && !hasTransitions
+        ? Math.max(videoEnd, probe.audioDurationSec ?? probe.durationSec)
+        : videoEnd;
       const available = end - Math.max(0, clip.trimStartSec ?? 0);
       let seconds = Math.min(Math.max(0, available) / speed, requested ?? Infinity);
       let frames: number | undefined;
@@ -961,6 +973,7 @@ export async function alignSequentialAudioTracks(
   clips: StitchClipInput[],
   tracks: StitchAudioInput[],
   signal?: AbortSignal,
+  keepClipAudio = true,
 ): Promise<StitchAudioInput[]> {
   if (tracks.length === 0) return [];
 
@@ -969,7 +982,7 @@ export async function alignSequentialAudioTracks(
   for (const clip of clips) {
     signal?.throwIfAborted();
     clipStartTimes.push(Number(cursor.toFixed(3)));
-    cursor += (await resolveClipPlaybackDurationSec(clip, probeMedia, { signal })) ?? 5;
+    cursor += (await resolveClipPlaybackDurationSec(clip, probeMedia, { signal, keepClipAudio })) ?? 5;
   }
 
   let voiceoverIdx = 0;
@@ -980,7 +993,13 @@ export async function alignSequentialAudioTracks(
   for (const track of tracks) {
     signal?.throwIfAborted();
     if (track.startSec !== undefined) {
-      aligned.push(track);
+      if (track.scheduledEndSec !== undefined) {
+        nextVoiceoverSec = Math.max(nextVoiceoverSec, track.scheduledEndSec);
+        const { scheduledEndSec: _scheduledEndSec, ...clean } = track;
+        aligned.push(clean);
+      } else {
+        aligned.push(track);
+      }
       continue;
     }
 

@@ -10,17 +10,21 @@ const IMAGE_EXTENSIONS = new Set(['.png', '.jpg', '.jpeg', '.webp', '.gif', '.av
 export async function resolveClipPlaybackDurationSec(
   clip: StitchClipInput,
   probeFn: (filePath: string, signal?: AbortSignal) => Promise<MediaProbeResult>,
-  options: { signal?: AbortSignal; requireVideoProbe?: boolean } = {},
+  options: { signal?: AbortSignal; requireVideoProbe?: boolean; keepClipAudio?: boolean } = {},
 ): Promise<number | null> {
   const ext = path.extname(clip.path).toLowerCase();
   if (IMAGE_EXTENSIONS.has(ext)) {
     return clip.durationSec && clip.durationSec > 0 ? clip.durationSec : 3;
   }
 
+  const keepClipAudio = options.keepClipAudio ?? true;
   let availableDur: number | undefined;
   try {
     const probe = await probeFn(clip.path, options.signal);
-    const measured = probe.videoDurationSec ?? probe.durationSec;
+    const videoDur = probe.videoDurationSec ?? probe.durationSec;
+    const useOriginalAudio = keepClipAudio && probe.hasAudio && clip.muted !== true;
+    const audioDur = useOriginalAudio ? (probe.audioDurationSec ?? probe.durationSec) : 0;
+    const measured = Math.max(videoDur > 0 ? videoDur : 0, audioDur > 0 ? audioDur : 0);
     if (measured > 0) availableDur = measured;
   } catch {
     // fail-open: fall back to stored clip metadata when media probing is unavailable
