@@ -1140,3 +1140,205 @@ for (const overflowDur of [2.2, 3.5]) {
     assert.equal(toneAudible(pcm, 3.1, 400), true, 'later standalone (400Hz) starts after bound C on clip D');
   });
 }
+
+for (const directScript of [true, false]) {
+  test(`#940 regression (${directScript ? 'direct' : 'inferred'}): 3s/1s/1s/1s clips keep individually synchronized bound C at 4s`, async t => {
+    const { server, clipBytes, seedAsset, stitchCanvas } = await setupBundleFixture(t);
+    const { project, canvas } = await server.store.createProject({ name: `PerLine Sync ${directScript}` });
+
+    const clip3File = path.join(project.rootDir, 'clip-3s-src.mp4');
+    await exec('ffmpeg', [
+      '-f', 'lavfi', '-i', 'color=c=red:s=160x90:d=3:r=24',
+      '-c:v', 'libx264', '-pix_fmt', 'yuv420p', clip3File,
+    ]);
+    const clip3Bytes = await readFile(clip3File);
+
+    const vidA = await seedAsset(project.id, project.rootDir, 'assets/videos/va.mp4', clip3Bytes, { kind: 'video', name: 'va.mp4', durationSec: 3 });
+    const vidB = await seedAsset(project.id, project.rootDir, 'assets/videos/vb.mp4', clipBytes, { kind: 'video', name: 'vb.mp4', durationSec: 1 });
+    const vidC = await seedAsset(project.id, project.rootDir, 'assets/videos/vc.mp4', clipBytes, { kind: 'video', name: 'vc.mp4', durationSec: 1 });
+    const vidD = await seedAsset(project.id, project.rootDir, 'assets/videos/vd.mp4', clipBytes, { kind: 'video', name: 'vd.mp4', durationSec: 1 });
+    const voiceB = await seedAsset(project.id, project.rootDir, 'assets/audio/vb.wav', makeToneWav(500, 0.7), {
+      kind: 'audio', name: 'vb.wav', durationSec: 0.7, role: 'voiceover',
+    });
+    const voiceC = await seedAsset(project.id, project.rootDir, 'assets/audio/vc.wav', makeToneWav(600, 0.7), {
+      kind: 'audio', name: 'vc.wav', durationSec: 0.7, role: 'voiceover',
+    });
+    const st = await seedAsset(project.id, project.rootDir, 'assets/audio/st.wav', makeToneWav(400, 1.25), {
+      kind: 'audio', name: 'st.wav', durationSec: 1.25, role: 'voiceover',
+    });
+
+    const nodes: CanvasNode[] = [
+      {
+        id: 'script-1',
+        type: 'script',
+        position: { x: 0, y: 0 },
+        data: {
+          label: 'Bound BC Script',
+          nodeType: 'script',
+          status: 'completed',
+          scriptShots: [
+            { id: 'sb', index: 1, title: 'Shot B', scene: 'B', visualPrompt: 'B', durationSec: 1, dialogue: 'Caption B', videoNodeId: 'vid-b', audioNodeId: 'aud-b' },
+            { id: 'sc', index: 2, title: 'Shot C', scene: 'C', visualPrompt: 'C', durationSec: 1, dialogue: 'Caption C', videoNodeId: 'vid-c', audioNodeId: 'aud-c' },
+          ],
+        },
+      },
+      { id: 'vid-a', type: 'video', position: { x: 100, y: 0 }, data: { label: 'Clip A 3s', nodeType: 'video', status: 'completed', outputAssets: [vidA] } },
+      { id: 'vid-b', type: 'video', position: { x: 200, y: 0 }, data: { label: 'Clip B', nodeType: 'video', status: 'completed', outputAssets: [vidB] } },
+      { id: 'vid-c', type: 'video', position: { x: 300, y: 0 }, data: { label: 'Clip C', nodeType: 'video', status: 'completed', outputAssets: [vidC] } },
+      { id: 'vid-d', type: 'video', position: { x: 400, y: 0 }, data: { label: 'Clip D', nodeType: 'video', status: 'completed', outputAssets: [vidD] } },
+      { id: 'aud-b', type: 'audio', position: { x: 100, y: 200 }, data: { label: 'Voice B', nodeType: 'audio', status: 'completed', audioTrackKind: 'voiceover', outputAssets: [voiceB] } },
+      { id: 'aud-c', type: 'audio', position: { x: 200, y: 200 }, data: { label: 'Voice C', nodeType: 'audio', status: 'completed', audioTrackKind: 'voiceover', outputAssets: [voiceC] } },
+      { id: 'aud-st', type: 'audio', position: { x: 300, y: 200 }, data: { label: 'Standalone 1.25s', nodeType: 'audio', status: 'completed', audioTrackKind: 'voiceover', outputAssets: [st] } },
+      { id: 'editor', type: 'editor', position: { x: 600, y: 0 }, data: { label: 'Editor', nodeType: 'editor', status: 'idle', width: 160, height: 90, aspectRatio: '16:9' } },
+    ];
+    const edges: CanvasDocument['edges'] = [
+      ...(directScript ? [{ id: 'e-s-ed', source: 'script-1', target: 'editor' }] : []),
+      { id: 'e-va-ed', source: 'vid-a', target: 'editor' },
+      { id: 'e-vb-ed', source: 'vid-b', target: 'editor' },
+      { id: 'e-vc-ed', source: 'vid-c', target: 'editor' },
+      { id: 'e-vd-ed', source: 'vid-d', target: 'editor' },
+      { id: 'e-b-ed', source: 'aud-b', target: 'editor' },
+      { id: 'e-c-ed', source: 'aud-c', target: 'editor' },
+      { id: 'e-st-ed', source: 'aud-st', target: 'editor' },
+    ];
+
+    const updated = await server.store.updateCanvas(project.id, canvas.id, { nodes, edges });
+    const { srt, pcm } = await inspectRenderedMp4(await stitchCanvas(project.id, updated, { nodeId: 'editor' }));
+
+    assert.match(srt, /00:00:04,000 --> .*\r?\nCaption C/);
+    assert.equal(toneAudible(pcm, 4.1, 600), true, 'bound C (600Hz) must remain synchronized at 4.0s');
+    assert.equal(toneAudible(pcm, 4.55, 600), true, 'bound C tail must finish within clip C');
+  });
+}
+
+for (const directScript of [true, false]) {
+  test(`#940 regression (${directScript ? 'direct' : 'inferred'}): inaccurate stored clip durationSec=2 on a 1s clip does not truncate final 1.8s recording`, async t => {
+    const { server, clipBytes, seedAsset, stitchCanvas } = await setupBundleFixture(t);
+    const { project, canvas } = await server.store.createProject({ name: `Stale Duration ${directScript}` });
+
+    const vidA = await seedAsset(project.id, project.rootDir, 'assets/videos/va.mp4', clipBytes, { kind: 'video', name: 'va.mp4', durationSec: 1 });
+    const vidB = await seedAsset(project.id, project.rootDir, 'assets/videos/vb.mp4', clipBytes, { kind: 'video', name: 'vb.mp4', durationSec: 1 });
+    const vidC = await seedAsset(project.id, project.rootDir, 'assets/videos/vc.mp4', clipBytes, { kind: 'video', name: 'vc.mp4', durationSec: 1 });
+    // Stored metadata claims 2s, but actual footage is 1s.
+    const vidD = await seedAsset(project.id, project.rootDir, 'assets/videos/vd.mp4', clipBytes, { kind: 'video', name: 'vd.mp4', durationSec: 2 });
+    const st1 = await seedAsset(project.id, project.rootDir, 'assets/audio/st1.wav', makeToneWav(400, 1.05), {
+      kind: 'audio', name: 'st1.wav', durationSec: 1.05, role: 'voiceover',
+    });
+    const voiceB = await seedAsset(project.id, project.rootDir, 'assets/audio/vb.wav', makeToneWav(600, 0.7), {
+      kind: 'audio', name: 'vb.wav', durationSec: 0.7, role: 'voiceover',
+    });
+    const st2 = await seedAsset(project.id, project.rootDir, 'assets/audio/st2.wav', makeToneWav(800, 1.8), {
+      kind: 'audio', name: 'st2.wav', durationSec: 1.8, role: 'voiceover',
+    });
+
+    const nodes: CanvasNode[] = [
+      {
+        id: 'script-1',
+        type: 'script',
+        position: { x: 0, y: 0 },
+        data: {
+          label: 'Bound B Script',
+          nodeType: 'script',
+          status: 'completed',
+          scriptShots: [
+            { id: 'sb', index: 1, title: 'Shot B', scene: 'B', visualPrompt: 'B', durationSec: 1, dialogue: 'Caption B', videoNodeId: 'vid-b', audioNodeId: 'aud-b' },
+          ],
+        },
+      },
+      { id: 'vid-a', type: 'video', position: { x: 100, y: 0 }, data: { label: 'Clip A', nodeType: 'video', status: 'completed', outputAssets: [vidA] } },
+      { id: 'vid-b', type: 'video', position: { x: 200, y: 0 }, data: { label: 'Clip B', nodeType: 'video', status: 'completed', outputAssets: [vidB] } },
+      { id: 'vid-c', type: 'video', position: { x: 300, y: 0 }, data: { label: 'Clip C', nodeType: 'video', status: 'completed', outputAssets: [vidC] } },
+      { id: 'vid-d', type: 'video', position: { x: 400, y: 0 }, data: { label: 'Clip D', nodeType: 'video', status: 'completed', outputAssets: [vidD] } },
+      { id: 'aud-st1', type: 'audio', position: { x: 100, y: 200 }, data: { label: 'Standalone 1.05s', nodeType: 'audio', status: 'completed', audioTrackKind: 'voiceover', outputAssets: [st1] } },
+      { id: 'aud-b', type: 'audio', position: { x: 200, y: 200 }, data: { label: 'Voice B', nodeType: 'audio', status: 'completed', audioTrackKind: 'voiceover', outputAssets: [voiceB] } },
+      { id: 'aud-st2', type: 'audio', position: { x: 300, y: 200 }, data: { label: 'Final 1.8s', nodeType: 'audio', status: 'completed', audioTrackKind: 'voiceover', outputAssets: [st2] } },
+      { id: 'editor', type: 'editor', position: { x: 600, y: 0 }, data: { label: 'Editor', nodeType: 'editor', status: 'idle', width: 160, height: 90, aspectRatio: '16:9' } },
+    ];
+    const edges: CanvasDocument['edges'] = [
+      ...(directScript ? [{ id: 'e-s-ed', source: 'script-1', target: 'editor' }] : []),
+      { id: 'e-va-ed', source: 'vid-a', target: 'editor' },
+      { id: 'e-vb-ed', source: 'vid-b', target: 'editor' },
+      { id: 'e-vc-ed', source: 'vid-c', target: 'editor' },
+      { id: 'e-vd-ed', source: 'vid-d', target: 'editor' },
+      { id: 'e-st1-ed', source: 'aud-st1', target: 'editor' },
+      { id: 'e-b-ed', source: 'aud-b', target: 'editor' },
+      { id: 'e-st2-ed', source: 'aud-st2', target: 'editor' },
+    ];
+
+    const updated = await server.store.updateCanvas(project.id, canvas.id, { nodes, edges });
+    const { srt, pcm } = await inspectRenderedMp4(await stitchCanvas(project.id, updated, { nodeId: 'editor' }));
+
+    assert.match(srt, /00:00:01,000 --> .*\r?\nCaption B/);
+    assert.equal(toneAudible(pcm, 2.1, 800), true, 'final 1.8s recording (800Hz) must start at 2s');
+    assert.equal(toneAudible(pcm, 3.65, 800), true, 'final 1.8s recording must survive inaccurate durationSec metadata');
+  });
+}
+
+test('#940 regression: imported ZIP with 1s/1s/3s/1s clips restores C caption/voice and packs trailing 2.9s standalone recording after C finishes', async t => {
+  const { server, clipBytes, seedAsset, stitchCanvas } = await setupBundleFixture(t);
+  const { project: srcProject, canvas: srcCanvas } = await server.store.createProject({ name: 'ZIP Same-Clip Pack' });
+
+  const clip3File = path.join(srcProject.rootDir, 'clip-3s-pack.mp4');
+  await exec('ffmpeg', [
+    '-f', 'lavfi', '-i', 'color=c=purple:s=160x90:d=3:r=24',
+    '-c:v', 'libx264', '-pix_fmt', 'yuv420p', clip3File,
+  ]);
+  const clip3Bytes = await readFile(clip3File);
+
+  const vidA = await seedAsset(srcProject.id, srcProject.rootDir, 'assets/videos/va.mp4', clipBytes, { kind: 'video', name: 'va.mp4', durationSec: 1 });
+  const vidB = await seedAsset(srcProject.id, srcProject.rootDir, 'assets/videos/vb.mp4', clipBytes, { kind: 'video', name: 'vb.mp4', durationSec: 1 });
+  const vidC = await seedAsset(srcProject.id, srcProject.rootDir, 'assets/videos/vc.mp4', clip3Bytes, { kind: 'video', name: 'vc.mp4', durationSec: 3 });
+  const vidD = await seedAsset(srcProject.id, srcProject.rootDir, 'assets/videos/vd.mp4', clipBytes, { kind: 'video', name: 'vd.mp4', durationSec: 1 });
+  const voiceC = await seedAsset(srcProject.id, srcProject.rootDir, 'assets/audio/vc.wav', makeToneWav(600, 0.7), {
+    kind: 'audio', name: 'vc.wav', durationSec: 0.7, role: 'voiceover',
+  });
+  const longSt = await seedAsset(srcProject.id, srcProject.rootDir, 'assets/audio/st.wav', makeToneWav(400, 2.9), {
+    kind: 'audio', name: 'st.wav', durationSec: 2.9, role: 'voiceover',
+  });
+
+  const nodes: CanvasNode[] = [
+    {
+      id: 'script-1',
+      type: 'script',
+      position: { x: 0, y: 0 },
+      data: {
+        label: 'Bound C Script',
+        nodeType: 'script',
+        status: 'completed',
+        scriptShots: [
+          { id: 'sc', index: 1, title: 'Shot C', scene: 'C', visualPrompt: 'C', durationSec: 3, dialogue: 'Caption C', videoNodeId: 'vid-c', audioNodeId: 'aud-c' },
+        ],
+      },
+    },
+    { id: 'vid-a', type: 'video', position: { x: 100, y: 0 }, data: { label: 'Clip A', nodeType: 'video', status: 'completed', outputAssets: [vidA] } },
+    { id: 'vid-b', type: 'video', position: { x: 200, y: 0 }, data: { label: 'Clip B', nodeType: 'video', status: 'completed', outputAssets: [vidB] } },
+    { id: 'vid-c', type: 'video', position: { x: 300, y: 0 }, data: { label: 'Clip C 3s', nodeType: 'video', status: 'completed', outputAssets: [vidC] } },
+    { id: 'vid-d', type: 'video', position: { x: 400, y: 0 }, data: { label: 'Clip D', nodeType: 'video', status: 'completed', outputAssets: [vidD] } },
+    { id: 'aud-c', type: 'audio', position: { x: 100, y: 200 }, data: { label: 'Voice C', nodeType: 'audio', status: 'completed', audioTrackKind: 'voiceover', outputAssets: [voiceC] } },
+    { id: 'aud-st', type: 'audio', position: { x: 200, y: 200 }, data: { label: 'Final 2.9s', nodeType: 'audio', status: 'completed', audioTrackKind: 'voiceover', outputAssets: [longSt] } },
+    { id: 'editor', type: 'editor', position: { x: 600, y: 0 }, data: { label: 'Editor', nodeType: 'editor', status: 'idle', width: 160, height: 90, aspectRatio: '16:9' } },
+  ];
+  const edges: CanvasDocument['edges'] = [
+    { id: 'e-s-ed', source: 'script-1', target: 'editor' },
+    { id: 'e-va-ed', source: 'vid-a', target: 'editor' },
+    { id: 'e-vb-ed', source: 'vid-b', target: 'editor' },
+    { id: 'e-vc-ed', source: 'vid-c', target: 'editor' },
+    { id: 'e-vd-ed', source: 'vid-d', target: 'editor' },
+    { id: 'e-c-ed', source: 'aud-c', target: 'editor' },
+    { id: 'e-st-ed', source: 'aud-st', target: 'editor' },
+  ];
+
+  await server.store.updateCanvas(srcProject.id, srcCanvas.id, { nodes, edges });
+  const { buffer: zipBuffer } = await exportProjectZip(server.store, srcProject.id);
+  const { project: dstProject } = await server.store.createProject({ name: 'Imported ZIP Pack' });
+  const imported = await importCanvasFromZip(server.store, dstProject.id, zipBuffer);
+  const importedEditor = imported.nodes.find(n => n.type === 'editor');
+  assert.ok(importedEditor, 'imported canvas must have editor node');
+
+  const { srt, pcm } = await inspectRenderedMp4(await stitchCanvas(dstProject.id, imported, { nodeId: importedEditor.id }));
+  assert.match(srt, /00:00:02,000 --> .*\r?\nCaption C/);
+  assert.equal(toneAudible(pcm, 2.1, 600), true, 'bound C (600Hz) must play aligned at 2.0s');
+  assert.equal(toneAudible(pcm, 2.55, 600), true, 'bound C tail must finish cleanly at 2.7s');
+  assert.equal(toneAudible(pcm, 2.8, 400), true, '2.9s standalone (400Hz) must start after C inside clip C');
+  assert.equal(toneAudible(pcm, 5.45, 400), true, '2.9s standalone tail must play through 5.6s without truncation');
+});
