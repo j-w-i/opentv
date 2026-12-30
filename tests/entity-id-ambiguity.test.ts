@@ -13,6 +13,7 @@ import { ProjectStore } from '../server/projects/store.ts';
 import { applyProjectUpdate, type ProjectPatchObject } from '../server/projects/project-update.ts';
 import { ProviderService } from '../server/providers/store.ts';
 import { NodeValidationError, WorkflowExecutor, type ProviderGatewayLike } from '../server/workflows/executor.ts';
+import { entitiesForId } from '../shared/entity-references.ts';
 import { collectConsumedNodeMediaRefs, validateCanvasNodeInputs, validateCanvasWorkflowInputs } from '../shared/node-validation.ts';
 import type { ProjectMetadata, StoryEntity } from '../shared/types.ts';
 import { VALID_PNG_BUFFER } from './fixtures/media.ts';
@@ -506,3 +507,267 @@ for (const reversed of [false, true]) {
     }
   });
 }
+
+function sameVisualVoiceCast(voiceA: string | null = 'Zephyr', voiceB: string | null = 'Puck'): StoryEntity[] {
+  const shared: Omit<StoryEntity, 'voiceId'> = {
+    id: 'c1',
+    name: 'Sam',
+    kind: 'character',
+    description: 'Navigator with a secret',
+    visualPrompt: 'curly dark hair, blue scarf',
+    refAssetPath: 'assets/refs/Sam.png',
+    refNodeId: 'sheet-sam',
+  };
+  return [
+    { ...shared, ...(voiceA !== null ? { voiceId: voiceA } : {}) },
+    { ...shared, ...(voiceB !== null ? { voiceId: voiceB } : {}) },
+    entity('c2', 'Nora', 'Station chief', 'long braid, green coat'),
+  ];
+}
+
+test('duplicate characters differing only in voice are distinguished in picker, validation, and Agent', async t => {
+  for (const reversed of [false, true]) {
+    await t.test(reversed ? 'reversed cast' : 'original cast', async t => {
+      const cast = reversed ? sameVisualVoiceCast().reverse() : sameVisualVoiceCast();
+      const { root, store, ids } = await setup(t, cast);
+      const diskProject = await store.getProject(ids[0]);
+      const diskCanvas = await store.getCanvas(...ids);
+      const node = diskCanvas.nodes.find(item => item.id === 'shot')!;
+
+      const issueEn = validateCanvasNodeInputs(diskCanvas, node, { entities: diskProject.entities, locale: 'en-US' });
+      assert.equal(issueEn?.code, 'consistency_character_ambiguous');
+      assert.match(issueEn!.message, /Sam \(voice: Puck\), Sam \(voice: Zephyr\)/);
+      const issueZh = validateCanvasNodeInputs(diskCanvas, node, { entities: diskProject.entities, locale: 'zh-CN' });
+      assert.match(issueZh!.message, /Sam（音色：Puck）、Sam（音色：Zephyr）/);
+
+      const runtime = runtimeFor(root, new ProjectStore(root));
+      const mention = await runtime.resolveMentions(ids[0], ids[1], '@entity:c1');
+      assert.match(mention.contextLines[0], /Sam（音色：Puck）、Sam（音色：Zephyr）/);
+      const turnContext = buildTurnContext({
+        project: diskProject, canvas: diskCanvas, mode: 'plan', references: [], query: 'use Sam',
+      });
+      const projectContext = JSON.parse(turnContext.match(/<project_context>(.*?)<\/project_context>/)![1]);
+      assert.deepEqual(projectContext.consistencyLock.characters[0], {
+        id: 'c1', ambiguous: true, candidates: ['Sam (voice: Puck)', 'Sam (voice: Zephyr)'],
+      });
+
+      const { useAppStore, server } = await loadCanvasStore(t);
+      t.mock.method(React, 'useSyncExternalStore', (_sub: unknown, read: () => unknown) => read());
+      const { CharacterLockAmbiguity } = await server.ssrLoadModule('/src/components/canvas/CharacterLockAmbiguity.tsx');
+      for (const [locale, expectedA, expectedB] of [
+        ['en-US', 'Sam (voice: Puck)', 'Sam (voice: Zephyr)'],
+        ['zh-CN', 'Sam（音色：Puck）', 'Sam（音色：Zephyr）'],
+      ] as const) {
+        useAppStore.setState({
+          locale, activeProjectId: ids[0], activeCanvasId: ids[1],
+          projects: [diskProject], canvases: { [`${ids[0]}:${ids[1]}`]: diskCanvas },
+          pushToast: () => {},
+        });
+        const html = renderToStaticMarkup(React.createElement(CharacterLockAmbiguity, {
+          canvas: diskCanvas, node, entities: diskProject.entities,
+        }));
+        assert.ok(html.includes(`>${expectedA}<`), html);
+        assert.ok(html.includes(`>${expectedB}<`), html);
+        assert.ok(html.indexOf(expectedA) < html.indexOf(expectedB), html);
+      }
+
+      // Also verify one character with no voice vs one with a voice.
+      const noVoiceCast = sameVisualVoiceCast(null, 'Puck');
+      useAppStore.setState({ locale: 'en-US', projects: [{ ...diskProject, entities: noVoiceCast }] });
+      const noVoiceHtml = renderToStaticMarkup(React.createElement(CharacterLockAmbiguity, {
+        canvas: diskCanvas, node, entities: noVoiceCast,
+      }));
+      assert.ok(noVoiceHtml.includes('>Sam (no voice)<'), noVoiceHtml);
+      assert.ok(noVoiceHtml.includes('>Sam (voice: Puck)<'), noVoiceHtml);
+    });
+  }
+});
+
+for (const scope of ['shot', 'project'] as const) {
+  for (const chosenVoice of ['Zephyr', 'Puck'] as const) {
+    test(`voice-only duplicate Sam accepts ${chosenVoice} (${scope} scope), survives reversed cast reopen and generates`, async t => {
+      const otherVoice = chosenVoice === 'Zephyr' ? 'Puck' : 'Zephyr';
+      const cast = sameVisualVoiceCast('Zephyr', 'Puck');
+      const { root, store, ids } = await setup(t, cast);
+      const [projectId, canvasId] = ids;
+      await store.addNode(...ids, { id: 'second', type: 'image', data: { label: 'Second', prompt: 'rooftop' } });
+      await mkdir(path.join(root, projectId, 'assets', 'refs'), { recursive: true });
+      await writeFile(path.join(root, projectId, 'assets/refs/Sam.png'), VALID_PNG_BUFFER);
+      await writeFile(path.join(root, projectId, 'assets/refs/nora.png'), VALID_PNG_BUFFER);
+
+      const { useAppStore, api, server } = await loadCanvasStore(t);
+      const initialProject = await store.getProject(projectId);
+      useAppStore.setState({ projects: [initialProject], activeProjectId: projectId, pushToast: () => {} });
+      api.updateProject = (id: string, patch: ProjectPatchObject) => applyProjectUpdate(store, id, patch);
+      const { recoverAmbiguousCharacterLock } = await server.ssrLoadModule('/src/store/characterLockRecovery.ts');
+
+      const chooseVoice = (
+        nodeId: string,
+        voice: string | undefined,
+        entities: StoryEntity[],
+        confirmProject?: () => Promise<boolean>,
+      ) => recoverAmbiguousCharacterLock({
+        projectId, canvasId, nodeId, characterId: 'c1', entities,
+        selected: entities.find(item => item.name === 'Sam' && item.voiceId === voice),
+        confirmProject,
+        updateProject: useAppStore.getState().updateProject,
+      });
+
+      if (scope === 'project') {
+        const declined = t.mock.fn(async () => false);
+        assert.equal(await chooseVoice('shot', chosenVoice, initialProject.entities!, declined), false);
+        assert.equal(declined.mock.callCount(), 1);
+        assert.deepEqual((await new ProjectStore(root).getProject(projectId)).entities, initialProject.entities);
+        const accepted = t.mock.fn(async () => true);
+        assert.equal(await chooseVoice('shot', chosenVoice, initialProject.entities!, accepted), true);
+        assert.equal(accepted.mock.callCount(), 1);
+      } else {
+        assert.equal(await chooseVoice('shot', chosenVoice, initialProject.entities!), true);
+        // Assign the second shot to the OTHER Sam voice to verify independent shot assignments stay intact.
+        const midProject = await new ProjectStore(root).getProject(projectId);
+        assert.equal(await chooseVoice('second', otherVoice, midProject.entities!), true);
+      }
+
+      // Reverse the saved cast order on disk and reopen from a fresh store.
+      const beforeReverse = await new ProjectStore(root).getProject(projectId);
+      await store.updateProject(projectId, { entities: [...beforeReverse.entities!].reverse() });
+
+      const reopened = new ProjectStore(root);
+      const reopenedProject = await reopened.getProject(projectId);
+      const reopenedCanvas = await reopened.getCanvas(...ids);
+      assert.equal(reopenedProject.entities!.length, 3);
+      assert.equal(new Set(reopenedProject.entities!.map(item => item.id)).size, 3);
+      for (const nodeId of ['shot', 'second']) {
+        const node = reopenedCanvas.nodes.find(item => item.id === nodeId)!;
+        assert.equal(validateCanvasNodeInputs(reopenedCanvas, node, {
+          entities: reopenedProject.entities, locale: 'en-US',
+        }), null);
+      }
+
+      const shotResolved = entitiesForId(reopenedProject.entities, 'c1', canvasId, 'shot');
+      assert.equal(shotResolved.length, 1);
+      assert.equal(shotResolved[0].entity.voiceId, chosenVoice);
+      assert.equal(shotResolved[0].entity.refAssetPath, 'assets/refs/Sam.png');
+
+      const secondResolved = entitiesForId(reopenedProject.entities, 'c1', canvasId, 'second');
+      assert.equal(secondResolved.length, 1);
+      assert.equal(secondResolved[0].entity.voiceId, scope === 'shot' ? otherVoice : chosenVoice);
+
+      const capturedRefs: string[][] = [];
+      const capturedPrompts: string[] = [];
+      const providers: ProviderGatewayLike = {
+        async generateImage(input) {
+          capturedPrompts.push(input.prompt);
+          capturedRefs.push((input.consistencyImagePaths ?? []).map(file => path.basename(file)).sort());
+          return { outputs: [], model: 'image' };
+        },
+        async generateText() { throw new Error('unexpected'); },
+        async generateVideo() { throw new Error('unexpected'); },
+        async generateAudio() { throw new Error('unexpected'); },
+      };
+      const executor = new WorkflowExecutor(reopened, providers);
+      await executor.runNode(projectId, canvasId, 'shot', { guarded: true });
+      await executor.runNode(projectId, canvasId, 'second', { guarded: true });
+      assert.deepEqual(capturedRefs, [['Sam.png', 'nora.png'], ['Sam.png', 'nora.png']]);
+      for (const prompt of capturedPrompts) {
+        assert.equal(prompt.split('curly dark hair, blue scarf').length - 1, 1);
+      }
+    });
+  }
+}
+
+test('voice-only duplicate recovery preserves concurrent voice edits and rejects ambiguous voice collisions', async t => {
+  for (const mode of ['other-character', 'other-sam', 'selected-sam'] as const) {
+    await t.test(`preserves concurrent edit (${mode})`, async t => {
+      const cast = sameVisualVoiceCast('Zephyr', 'Puck');
+      const { root, store, ids } = await setup(t, cast);
+      const [projectId, canvasId] = ids;
+      const { useAppStore, api, server } = await loadCanvasStore(t);
+      const initial = await store.getProject(projectId);
+      useAppStore.setState({ projects: [initial], activeProjectId: projectId, pushToast: () => {} });
+      api.updateProject = (id: string, patch: ProjectPatchObject) => applyProjectUpdate(store, id, patch);
+      const { recoverAmbiguousCharacterLock } = await server.ssrLoadModule('/src/store/characterLockRecovery.ts');
+
+      const edited = initial.entities!.slice().reverse().map(item => {
+        if (mode === 'other-character' && item.name === 'Nora') return { ...item, voiceId: 'Kore' };
+        if (mode === 'other-sam' && item.name === 'Sam' && item.voiceId === 'Puck') return { ...item, voiceId: 'Fenrir' };
+        if (mode === 'selected-sam' && item.name === 'Sam' && item.voiceId === 'Zephyr') return { ...item, voiceId: 'Fenrir' };
+        return item;
+      });
+      const [, ok] = await Promise.all([
+        store.updateProject(projectId, { entities: edited }),
+        recoverAmbiguousCharacterLock({
+          projectId, canvasId, nodeId: 'shot', characterId: 'c1',
+          entities: initial.entities,
+          selected: initial.entities!.find(item => item.name === 'Sam' && item.voiceId === 'Zephyr'),
+          updateProject: useAppStore.getState().updateProject,
+        }),
+      ]);
+      assert.equal(ok, true);
+
+      const saved = (await new ProjectStore(root).getProject(projectId)).entities!;
+      assert.deepEqual(saved.map(item => [item.name, item.voiceId]), edited.map(item => [item.name, item.voiceId]));
+      const resolved = entitiesForId(saved, 'c1', canvasId, 'shot');
+      assert.equal(resolved.length, 1);
+      assert.equal(resolved[0].entity.voiceId, mode === 'selected-sam' ? 'Fenrir' : 'Zephyr');
+    });
+  }
+
+  for (const mode of ['both-edited', 'collapsed-same-voice'] as const) {
+    await t.test(`rejects stale choice when ${mode}`, async t => {
+      const cast = sameVisualVoiceCast('Zephyr', 'Puck');
+      const { root, store, ids } = await setup(t, cast);
+      const [projectId, canvasId] = ids;
+      const { useAppStore, api, server } = await loadCanvasStore(t);
+      const initial = await store.getProject(projectId);
+      useAppStore.setState({ projects: [initial], activeProjectId: projectId, pushToast: () => {} });
+      api.updateProject = (id: string, patch: ProjectPatchObject) => applyProjectUpdate(store, id, patch);
+      const { recoverAmbiguousCharacterLock } = await server.ssrLoadModule('/src/store/characterLockRecovery.ts');
+
+      const mutated = initial.entities!.map(item => {
+        if (item.name !== 'Sam') return item;
+        if (mode === 'both-edited') {
+          return { ...item, voiceId: item.voiceId === 'Zephyr' ? 'Kore' : 'Fenrir' };
+        }
+        return { ...item, voiceId: 'Zephyr' };
+      });
+      await store.updateProject(projectId, { entities: mutated });
+      const ok = await recoverAmbiguousCharacterLock({
+        projectId, canvasId, nodeId: 'shot', characterId: 'c1',
+        entities: initial.entities,
+        selected: initial.entities!.find(item => item.name === 'Sam' && item.voiceId === 'Zephyr'),
+        updateProject: useAppStore.getState().updateProject,
+      });
+      assert.equal(ok, false);
+      assert.deepEqual((await new ProjectStore(root).getProject(projectId)).entities, mutated);
+    });
+  }
+
+  await t.test('accepts choosing a no-voice duplicate Sam and preserves concurrent voice assignment', async t => {
+    const cast = sameVisualVoiceCast(null, 'Puck');
+    const { root, store, ids } = await setup(t, cast);
+    const [projectId, canvasId] = ids;
+    const { useAppStore, api, server } = await loadCanvasStore(t);
+    const initial = await store.getProject(projectId);
+    useAppStore.setState({ projects: [initial], activeProjectId: projectId, pushToast: () => {} });
+    api.updateProject = (id: string, patch: ProjectPatchObject) => applyProjectUpdate(store, id, patch);
+    const { recoverAmbiguousCharacterLock } = await server.ssrLoadModule('/src/store/characterLockRecovery.ts');
+
+    const edited = initial.entities!.map(item =>
+      item.name === 'Sam' && item.voiceId === undefined ? { ...item, voiceId: 'Zephyr' } : item);
+    const [, ok] = await Promise.all([
+      store.updateProject(projectId, { entities: edited }),
+      recoverAmbiguousCharacterLock({
+        projectId, canvasId, nodeId: 'shot', characterId: 'c1',
+        entities: initial.entities,
+        selected: initial.entities!.find(item => item.name === 'Sam' && item.voiceId === undefined),
+        updateProject: useAppStore.getState().updateProject,
+      }),
+    ]);
+    assert.equal(ok, true);
+    const saved = (await new ProjectStore(root).getProject(projectId)).entities!;
+    const resolved = entitiesForId(saved, 'c1', canvasId, 'shot');
+    assert.equal(resolved.length, 1);
+    assert.equal(resolved[0].entity.voiceId, 'Zephyr');
+  });
+});
