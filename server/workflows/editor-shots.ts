@@ -1,8 +1,6 @@
-import path from 'node:path';
 import type { CanvasDocument, ScriptShot } from '../../shared/types.ts';
+import { resolveClipPlaybackDurationSec } from '../media/clip-timing.ts';
 import { probeMedia, type StitchClipInput } from '../media/ffmpeg.ts';
-
-const IMAGE_EXTENSIONS = new Set(['.png', '.jpg', '.jpeg', '.webp', '.gif', '.avif', '.bmp']);
 
 // Empty slots advance subtitle timing through clips without a corresponding shot.
 export type EditorShot = Partial<ScriptShot>;
@@ -109,29 +107,8 @@ async function clipTimeline(
   let cursor = 0;
   for (const clip of clips) {
     starts.push(Number(cursor.toFixed(3)));
-    const ext = path.extname(clip.path).toLowerCase();
-    let dur: number;
-    if (IMAGE_EXTENSIONS.has(ext)) {
-      dur = clip.durationSec && clip.durationSec > 0 ? clip.durationSec : 3;
-    } else {
-      let availableDur: number;
-      try {
-        const probe = await probeMedia(clip.path);
-        if (!(probe.durationSec > 0)) return null;
-        availableDur = probe.durationSec;
-      } catch {
-        // fail-open: cannot establish available footage duration, keep playable baseline order
-        return null;
-      }
-      if (clip.trimStartSec !== undefined && clip.trimEndSec !== undefined) {
-        const trimmedAvailable = Math.max(0, availableDur - Math.max(0, clip.trimStartSec));
-        dur = Math.max(0.2, Math.min(clip.trimEndSec - clip.trimStartSec, trimmedAvailable || availableDur));
-      } else if (clip.durationSec && clip.durationSec > 0) {
-        dur = Math.min(clip.durationSec, availableDur);
-      } else {
-        dur = availableDur;
-      }
-    }
+    const dur = await resolveClipPlaybackDurationSec(clip, probeMedia, { requireVideoProbe: true });
+    if (dur === null) return null;
     cursor += dur;
     ends.push(Number(cursor.toFixed(3)));
   }
@@ -157,6 +134,7 @@ interface ScheduleMetrics<T> {
   perBoundDelayMs: Map<T, number>;
   perBoundMissed: Set<T>;
   tightenedStarts: Map<T, number>;
+  scheduledStarts: Map<T, number>;
 }
 
 function simulateVoiceovers<T extends { clipIndex?: number }>(
@@ -177,6 +155,7 @@ function simulateVoiceovers<T extends { clipIndex?: number }>(
   const perBoundDelayMs = new Map<T, number>();
   const perBoundMissed = new Set<T>();
   const tightenedStarts = new Map<T, number>();
+  const scheduledStarts = new Map<T, number>();
 
   for (let i = 0; i < order.length; i++) {
     const track = order[i];
@@ -205,6 +184,9 @@ function simulateVoiceovers<T extends { clipIndex?: number }>(
       }
     }
 
+    const roundedStartSec = Number(startSec.toFixed(3));
+    scheduledStarts.set(track, roundedStartSec);
+
     if (startSec >= totalSec - 1e-6) {
       lostTotal++;
       if (track.clipIndex !== undefined) lostBound++;
@@ -225,7 +207,17 @@ function simulateVoiceovers<T extends { clipIndex?: number }>(
     nextVoiceoverSec = startSec + Math.max(0.5, rawDur);
     voiceoverIdx = track.clipIndex !== undefined ? Math.max(voiceoverIdx, track.clipIndex + 1) : voiceoverIdx + 1;
   }
-  return { lostBound, lostTotal, truncatedMs, boundMissed, boundDelayMs, perBoundDelayMs, perBoundMissed, tightenedStarts };
+  return {
+    lostBound,
+    lostTotal,
+    truncatedMs,
+    boundMissed,
+    boundDelayMs,
+    perBoundDelayMs,
+    perBoundMissed,
+    tightenedStarts,
+    scheduledStarts,
+  };
 }
 
 function isParetoAdmissible<T>(cand: ScheduleMetrics<T>, base: ScheduleMetrics<T>): boolean {
@@ -329,7 +321,7 @@ export async function orderIndexedVoiceovers<
   search(0, 0);
 
   const finalVoices = bestOrder.map(track => {
-    const startSec = bestMetrics.tightenedStarts.get(track);
+    const startSec = bestMetrics.scheduledStarts.get(track);
     return startSec !== undefined ? { ...track, startSec } : track;
   });
   let nextVoice = 0;

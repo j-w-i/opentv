@@ -6,6 +6,7 @@ import type { ShotCaption, SubtitleStyleKind } from '../../shared/editor-subtitl
 import { editorAss } from './editor-captions.ts';
 import { probeEncoder, videoEncoderArgs } from './h264-encoder.ts';
 import { hasCompleteStillImage, writePortrait, type StillImageDemuxer } from './image-integrity.ts';
+import { resolveClipPlaybackDurationSec } from './clip-timing.ts';
 import { runCommand as execFileAsync } from '../child-processes.ts';
 import { existsSync } from 'node:fs';
 import { open, readFile, stat } from 'node:fs/promises';
@@ -968,24 +969,7 @@ export async function alignSequentialAudioTracks(
   for (const clip of clips) {
     signal?.throwIfAborted();
     clipStartTimes.push(Number(cursor.toFixed(3)));
-    let dur = clip.durationSec;
-    if (!dur || dur <= 0) {
-      const ext = path.extname(clip.path).toLowerCase();
-      if (IMAGE_EXTENSIONS.has(ext)) {
-        dur = 3;
-      } else {
-        try {
-          const probe = await probeMedia(clip.path, signal);
-          dur = probe.durationSec > 0 ? probe.durationSec : 5;
-        } catch {
-          dur = 5;
-        }
-      }
-    }
-    if (clip.trimStartSec !== undefined && clip.trimEndSec !== undefined) {
-      dur = Math.max(0.2, clip.trimEndSec - clip.trimStartSec);
-    }
-    cursor += dur;
+    cursor += (await resolveClipPlaybackDurationSec(clip, probeMedia, { signal })) ?? 5;
   }
 
   let voiceoverIdx = 0;
