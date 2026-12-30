@@ -1825,10 +1825,7 @@ export async function createServer(
         const voices = rawAudios.filter(indexedVoice).sort((a, b) => a.clipIndex! - b.clipIndex!);
         let nextVoice = 0;
         absAudios = await ffmpegMedia.alignSequentialAudioTracks(
-          absClips,
-          rawAudios.map(track => indexedVoice(track) ? voices[nextVoice++] : track),
-          signal,
-          effectiveKeepClipAudio,
+          absClips, rawAudios.map(track => indexedVoice(track) ? voices[nextVoice++] : track), signal, effectiveKeepClipAudio,
         );
       }
 

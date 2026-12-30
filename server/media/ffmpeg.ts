@@ -638,9 +638,7 @@ export async function stitchClips(options: StitchOptions): Promise<StitchResult>
       const useOriginalAudio = keepClipAudio && probe.hasAudio && clip.muted !== true;
       const videoEnd = (probe.videoDurationSec ?? probe.durationSec) + (probe.videoStartSec ?? 0);
       // A trim can keep sound past the last frame, which then stays on screen. Transitions cut at the picture.
-      const end = trimSourceDur !== undefined && useOriginalAudio && !hasTransitions
-        ? Math.max(videoEnd, probe.audioDurationSec ?? probe.durationSec)
-        : videoEnd;
+      const end = trimSourceDur !== undefined && useOriginalAudio && !hasTransitions ? Math.max(videoEnd, probe.audioDurationSec ?? probe.durationSec) : videoEnd;
       const available = end - Math.max(0, clip.trimStartSec ?? 0);
       let seconds = Math.min(Math.max(0, available) / speed, requested ?? Infinity);
       let frames: number | undefined;
@@ -997,9 +995,7 @@ export async function alignSequentialAudioTracks(
         nextVoiceoverSec = Math.max(nextVoiceoverSec, track.scheduledEndSec);
         const { scheduledEndSec: _scheduledEndSec, ...clean } = track;
         aligned.push(clean);
-      } else {
-        aligned.push(track);
-      }
+      } else aligned.push(track);
       continue;
     }
 
