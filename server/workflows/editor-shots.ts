@@ -101,7 +101,7 @@ export function omittedEditorVoiceovers(
   return omitted;
 }
 
-async function clipTimeline(clips: StitchClipInput[]): Promise<number[]> {
+async function clipTimeline(clips: StitchClipInput[]): Promise<{ starts: number[]; totalSec: number }> {
   const starts: number[] = [];
   let cursor = 0;
   for (const clip of clips) {
@@ -126,7 +126,7 @@ async function clipTimeline(clips: StitchClipInput[]): Promise<number[]> {
     }
     cursor += dur;
   }
-  return starts;
+  return { starts, totalSec: Number(cursor.toFixed(3)) };
 }
 
 async function voiceoverDurationSec(filePath: string): Promise<number> {
@@ -141,8 +141,9 @@ async function voiceoverDurationSec(filePath: string): Promise<number> {
 
 // Sequential alignment advances a shared voice cursor. Order all voiceover tracks by
 // effective clip slot — keeping bound voiceovers on their clipIndex while assigning
-// standalone voiceovers to the earliest unclaimed clip slot whose gap fits before the
-// next bound voiceover — and leave pre-timed tracks, music and sound effects in place.
+// standalone voiceovers to the earliest unclaimed clip slot whose remaining gap fits
+// before the next bound voiceover (without cutting off dialogue past total video length) —
+// and leave pre-timed tracks, music and sound effects in their original places.
 export async function orderIndexedVoiceovers<
   T extends { path: string; role?: string; clipIndex?: number; startSec?: number },
 >(tracks: T[], clips: StitchClipInput[]): Promise<T[]> {
@@ -155,35 +156,76 @@ export async function orderIndexedVoiceovers<
     return tracks.map(track => (isVoice(track) ? sorted[nextVoice++] : track));
   }
 
-  const starts = await clipTimeline(clips);
-  const claimed = new Set(voices.flatMap(track => (track.clipIndex !== undefined ? [track.clipIndex] : [])));
-  const boundSlots = [...claimed].sort((a, b) => a - b);
-  let minSlot = 0;
+  const { starts, totalSec } = await clipTimeline(clips);
+  const durs = new Map<T, number>();
+  await Promise.all(voices.map(async track => durs.set(track, await voiceoverDurationSec(track.path))));
 
-  const chooseSlot = async (filePath: string): Promise<number> => {
-    const dur = await voiceoverDurationSec(filePath);
+  const boundBySlot = new Map<number, T[]>();
+  for (const track of voices) {
+    if (track.clipIndex === undefined) continue;
+    const list = boundBySlot.get(track.clipIndex) ?? [];
+    list.push(track);
+    boundBySlot.set(track.clipIndex, list);
+  }
+  const claimed = new Set(boundBySlot.keys());
+  const boundSlots = [...claimed].sort((a, b) => a - b);
+
+  const advanceThroughBounds = (cur: number, fromSlot: number, toSlot: number): number => {
+    let next = cur;
+    for (const idx of boundSlots) {
+      if (idx < fromSlot || idx >= toSlot) continue;
+      for (const bound of boundBySlot.get(idx) ?? []) {
+        const start = Math.max(next, starts[idx] ?? next);
+        next = start + (durs.get(bound) ?? 3);
+      }
+    }
+    return next;
+  };
+
+  let minSlot = 0;
+  let cursor = 0;
+
+  const chooseSlot = (track: T): number => {
+    const dur = durs.get(track) ?? 3;
+    let firstUnclaimed: number | undefined;
+    let firstUnclaimedCursor = cursor;
+    let scanCursor = cursor;
+    let scanFrom = minSlot;
+
     for (let slot = minSlot; ; slot++) {
+      scanCursor = advanceThroughBounds(scanCursor, scanFrom, slot);
+      scanFrom = slot;
       if (claimed.has(slot)) continue;
+      const slotStart = starts[slot] !== undefined ? Math.max(scanCursor, starts[slot]) : scanCursor;
+      if (firstUnclaimed === undefined) {
+        firstUnclaimed = slot;
+        firstUnclaimedCursor = slotStart + dur;
+      }
       const nextBound = boundSlots.find(idx => idx > slot);
       if (nextBound === undefined) {
-        minSlot = slot + 1;
-        return slot;
+        if (slotStart + dur <= totalSec + 1e-6 || firstUnclaimed === slot) {
+          minSlot = slot + 1;
+          cursor = slotStart + dur;
+          return slot;
+        }
+        minSlot = firstUnclaimed + 1;
+        cursor = firstUnclaimedCursor;
+        return firstUnclaimed;
       }
-      const slotStart = starts[slot];
       const nextBoundStart = starts[nextBound];
-      if (slotStart === undefined || nextBoundStart === undefined || slotStart + dur <= nextBoundStart + 1e-6) {
+      if (nextBoundStart === undefined || slotStart + dur <= nextBoundStart + 1e-6) {
         minSlot = slot + 1;
+        cursor = slotStart + dur;
         return slot;
       }
     }
   };
 
-  const entries: Array<{ track: T; order: number; slot: number }> = [];
-  for (let order = 0; order < voices.length; order++) {
-    const track = voices[order];
-    const slot = track.clipIndex !== undefined ? track.clipIndex : await chooseSlot(track.path);
-    entries.push({ track, order, slot });
-  }
+  const entries = voices.map((track, order) => ({
+    track,
+    order,
+    slot: track.clipIndex !== undefined ? track.clipIndex : chooseSlot(track),
+  }));
   const ordered = entries
     .sort((a, b) => a.slot - b.slot || a.order - b.order)
     .map(entry => entry.track);
