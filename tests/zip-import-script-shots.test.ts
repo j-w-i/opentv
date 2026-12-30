@@ -512,3 +512,131 @@ test('#940 regression: omitted detached voiceover with missing file does not blo
   });
   assert.notEqual(res.status, 200, 'missing included audio must still fail export validation');
 });
+
+for (const layout of ['single-normal', 'single-reversed', 'separate-scripts'] as const) {
+  test(`#940 regression (${layout}): detached shot keeps caption and narration on an unclaimed clip alongside an explicitly bound sibling`, async t => {
+    const { server, clipBytes, seedAsset, stitchCanvas } = await setupBundleFixture(t);
+    const { project, canvas } = await server.store.createProject({ name: `Unclaimed Clip ${layout}` });
+
+    const vid1 = await seedAsset(project.id, project.rootDir, 'assets/videos/v1.mp4', clipBytes, {
+      kind: 'video', name: 'v1.mp4', durationSec: 1,
+    });
+    const vid2 = await seedAsset(project.id, project.rootDir, 'assets/videos/v2.mp4', clipBytes, {
+      kind: 'video', name: 'v2.mp4', durationSec: 1,
+    });
+    const voiceA = await seedAsset(project.id, project.rootDir, 'assets/audio/voiceA.wav', makeToneWav(400, 0.4), {
+      kind: 'audio', name: 'voiceA.wav', durationSec: 0.4, role: 'voiceover',
+    });
+    const voiceB = await seedAsset(project.id, project.rootDir, 'assets/audio/voiceB.wav', makeToneWav(600, 0.4), {
+      kind: 'audio', name: 'voiceB.wav', durationSec: 0.4, role: 'voiceover',
+    });
+
+    const shotA: ScriptShot = {
+      id: 'shot-a', index: 1, title: 'Shot A', scene: 'Detached A', visualPrompt: 'A',
+      durationSec: 1, dialogue: 'Caption A', visualBindingDetached: true, audioNodeId: 'voice-a',
+    };
+    const shotB: ScriptShot = {
+      id: 'shot-b', index: 2, title: 'Shot B', scene: 'Bound B', visualPrompt: 'B',
+      durationSec: 1, dialogue: 'Caption B',
+      videoNodeId: layout === 'single-reversed' ? 'vid-1' : 'vid-2',
+      audioNodeId: 'voice-b',
+    };
+
+    const scriptNodes: CanvasNode[] = layout === 'separate-scripts'
+      ? [
+          { id: 'script-a', type: 'script', position: { x: 0, y: 0 }, data: { label: 'Script A', nodeType: 'script', status: 'completed', scriptShots: [shotA] } },
+          { id: 'script-b', type: 'script', position: { x: 0, y: 120 }, data: { label: 'Script B', nodeType: 'script', status: 'completed', scriptShots: [shotB] } },
+        ]
+      : [
+          {
+            id: 'script', type: 'script', position: { x: 0, y: 0 },
+            data: {
+              label: 'Script', nodeType: 'script', status: 'completed',
+              scriptShots: layout === 'single-reversed' ? [shotB, shotA] : [shotA, shotB],
+            },
+          },
+        ];
+
+    const nodes: CanvasNode[] = [
+      ...scriptNodes,
+      { id: 'vid-1', type: 'video', position: { x: 200, y: 0 }, data: { label: 'Video 1', nodeType: 'video', status: 'completed', outputAssets: [vid1] } },
+      { id: 'vid-2', type: 'video', position: { x: 200, y: 120 }, data: { label: 'Video 2', nodeType: 'video', status: 'completed', outputAssets: [vid2] } },
+      { id: 'voice-a', type: 'audio', position: { x: 200, y: layout === 'single-reversed' ? 360 : 240 }, data: { label: 'Voice A', nodeType: 'audio', status: 'completed', audioTrackKind: 'voiceover', outputAssets: [voiceA] } },
+      { id: 'voice-b', type: 'audio', position: { x: 200, y: layout === 'single-reversed' ? 240 : 360 }, data: { label: 'Voice B', nodeType: 'audio', status: 'completed', audioTrackKind: 'voiceover', outputAssets: [voiceB] } },
+      { id: 'editor', type: 'editor', position: { x: 500, y: 0 }, data: { label: 'Editor', nodeType: 'editor', status: 'idle', width: 160, height: 90, aspectRatio: '16:9' } },
+    ];
+    const edges: CanvasDocument['edges'] = [
+      ...scriptNodes.map((n, i) => ({ id: `e-script-${i}`, source: n.id, target: 'editor' })),
+      { id: 'e-v1', source: 'vid-1', target: 'editor' },
+      { id: 'e-v2', source: 'vid-2', target: 'editor' },
+      { id: 'e-va', source: 'voice-a', target: 'editor' },
+      { id: 'e-vb', source: 'voice-b', target: 'editor' },
+    ];
+    const saved = await server.store.updateCanvas(project.id, canvas.id, { nodes, edges });
+    const mp4 = await stitchCanvas(project.id, saved, { nodeId: 'editor' });
+    const { srt, pcm } = await inspectRenderedMp4(mp4);
+
+    if (layout === 'single-reversed') {
+      assert.match(srt, /00:00:00,000 --> .*\r?\nCaption B[\s\S]*00:00:01,000 --> .*\r?\nCaption A/);
+      assert.equal(toneAudible(pcm, 0.1, 600), true, 'clip 0 must play bound B voice (600Hz)');
+      assert.equal(toneAudible(pcm, 1.1, 400), true, 'unclaimed clip 1 must play detached A voice (400Hz)');
+    } else {
+      assert.match(srt, /00:00:00,000 --> .*\r?\nCaption A[\s\S]*00:00:01,000 --> .*\r?\nCaption B/);
+      assert.equal(toneAudible(pcm, 0.1, 400), true, 'unclaimed clip 0 must play detached A voice (400Hz)');
+      assert.equal(toneAudible(pcm, 1.1, 600), true, 'clip 1 must play bound B voice (600Hz)');
+    }
+  });
+}
+
+test('#940 regression: disconnected draft referencing a directly connected recording does not suppress inferred-caption editor narration', async t => {
+  const { server, clipBytes, seedAsset, stitchCanvas } = await setupBundleFixture(t);
+  const { project, canvas } = await server.store.createProject({ name: 'Disconnected Draft Audio' });
+
+  const vid1 = await seedAsset(project.id, project.rootDir, 'assets/videos/v1.mp4', clipBytes, {
+    kind: 'video', name: 'v1.mp4', durationSec: 1,
+  });
+  const voice = await seedAsset(project.id, project.rootDir, 'assets/audio/voice.wav', makeToneWav(400, 0.5), {
+    kind: 'audio', name: 'voice.wav', durationSec: 0.5, role: 'voiceover',
+  });
+
+  const baseNodes: CanvasNode[] = [
+    {
+      id: 'inferred-script', type: 'script', position: { x: 0, y: 0 },
+      data: {
+        label: 'Main Script', nodeType: 'script', status: 'completed',
+        scriptShots: [{ id: 's1', index: 1, title: 'Shot 1', scene: 'Main', visualPrompt: 'Main', durationSec: 1, dialogue: 'Inferred caption' }],
+      },
+    },
+    { id: 'vid-1', type: 'video', position: { x: 200, y: 0 }, data: { label: 'Video 1', nodeType: 'video', status: 'completed', outputAssets: [vid1] } },
+    { id: 'voice-400', type: 'audio', position: { x: 200, y: 150 }, data: { label: 'Direct Voice', nodeType: 'audio', status: 'completed', audioTrackKind: 'voiceover', outputAssets: [voice] } },
+    { id: 'editor', type: 'editor', position: { x: 500, y: 0 }, data: { label: 'Editor', nodeType: 'editor', status: 'idle', width: 160, height: 90, aspectRatio: '16:9' } },
+  ];
+  const baseEdges: CanvasDocument['edges'] = [
+    { id: 'e-script-v1', source: 'inferred-script', target: 'vid-1' },
+    { id: 'e-v1-ed', source: 'vid-1', target: 'editor' },
+    { id: 'e-voice-ed', source: 'voice-400', target: 'editor' },
+  ];
+
+  const withoutDraft = await server.store.updateCanvas(project.id, canvas.id, { nodes: baseNodes, edges: baseEdges });
+  const beforeRender = await inspectRenderedMp4(await stitchCanvas(project.id, withoutDraft, { nodeId: 'editor' }));
+  assert.match(beforeRender.srt, /00:00:00,000 --> .*\r?\nInferred caption/);
+  assert.equal(toneAudible(beforeRender.pcm, 0.1, 400), true, 'baseline render must keep directly connected 400Hz voice');
+
+  const draftNode: CanvasNode = {
+    id: 'disconnected-draft', type: 'script', position: { x: 0, y: 300 },
+    data: {
+      label: 'Disconnected Draft', nodeType: 'script', status: 'completed',
+      scriptShots: [{
+        id: 'draft-1', index: 1, title: 'Draft A', scene: 'Draft', visualPrompt: 'Draft',
+        durationSec: 1, dialogue: 'Draft caption', visualBindingDetached: true, audioNodeId: 'voice-400',
+      }],
+    },
+  };
+  const withDraft = await server.store.updateCanvas(project.id, canvas.id, {
+    nodes: [...baseNodes, draftNode],
+    edges: baseEdges,
+  });
+  const afterRender = await inspectRenderedMp4(await stitchCanvas(project.id, withDraft, { nodeId: 'editor' }));
+  assert.equal(afterRender.srt, beforeRender.srt, 'adding a disconnected draft must leave captions unchanged');
+  assert.equal(toneAudible(afterRender.pcm, 0.1, 400), true, 'adding a disconnected draft must not suppress directly connected 400Hz voice');
+});

@@ -14,7 +14,7 @@ export function resolveEditorShots(
   });
 
   // Only a direct editor edge supplies a position for a detached shot, and an
-  // explicitly bound shot matching a selected clip takes priority over detached shots.
+  // explicitly bound shot takes priority over a detached shot at that same clip.
   const hasVisual = (shot: ScriptShot) => Boolean(shot.videoNodeId || shot.imageNodeId);
   const explicitClipIndex = (shot: ScriptShot) =>
     clipIndex.get(shot.videoNodeId ?? '') ?? clipIndex.get(shot.imageNodeId ?? '');
@@ -26,11 +26,14 @@ export function resolveEditorShots(
     }
   };
   if (connectedShots.length) {
-    const hasMatchedVisual = connectedShots.some(
-      shot => hasVisual(shot) && explicitClipIndex(shot) !== undefined,
-    );
+    const claimedClipIndices = new Set<number>();
+    for (const shot of connectedShots) {
+      if (!hasVisual(shot)) continue;
+      const index = explicitClipIndex(shot);
+      if (index !== undefined && index < clipNodeIds.length) claimedClipIndices.add(index);
+    }
     connectedShots.forEach((shot, position) => {
-      if (!hasVisual(shot) && shot.visualBindingDetached && hasMatchedVisual) return;
+      if (!hasVisual(shot) && shot.visualBindingDetached && claimedClipIndices.has(position)) return;
       bind(shot, position);
     });
   } else {
@@ -78,11 +81,14 @@ export function omittedEditorVoiceovers(
 ): Set<string> {
   const omitted = new Set<string>();
   if (!matchedShots.length) return omitted;
+  const matchedSet = new Set<EditorShot>(matchedShots);
   const candidateShots = connectedShots.length
     ? connectedShots
-    : canvas.nodes.flatMap(n =>
-      n.type === 'director' || n.type === 'script' || n.type === 'text' ? (n.data.scriptShots ?? []) : [],
-    );
+    : canvas.nodes.flatMap(n => {
+      if (n.type !== 'director' && n.type !== 'script' && n.type !== 'text') return [];
+      const shots = n.data.scriptShots;
+      return shots?.some(shot => matchedSet.has(shot)) ? shots : [];
+    });
   for (const shot of candidateShots) {
     if (shot.visualBindingDetached && shot.audioNodeId && !audioNodeIdToClipIndex.has(shot.audioNodeId)) {
       omitted.add(shot.audioNodeId);
