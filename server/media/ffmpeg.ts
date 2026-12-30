@@ -6,7 +6,7 @@ import type { ShotCaption, SubtitleStyleKind } from '../../shared/editor-subtitl
 import { editorAss } from './editor-captions.ts';
 import { probeEncoder, videoEncoderArgs } from './h264-encoder.ts';
 import { hasCompleteStillImage, writePortrait, type StillImageDemuxer } from './image-integrity.ts';
-import { resolveClipPlaybackDurationSec } from './clip-timing.ts';
+import { probeClipEndSec, resolveClipPlaybackDurationSec } from './clip-timing.ts';
 import { runCommand as execFileAsync } from '../child-processes.ts';
 import { existsSync } from 'node:fs';
 import { open, readFile, stat } from 'node:fs/promises';
@@ -37,8 +37,9 @@ export interface MediaProbeResult {
   /** The container can outlast the picture (for example, a longer audio track). */
   videoDurationSec?: number;
   videoStartSec?: number; // relative to the start of the file
-  /** Duration of the primary selected audio stream (`0:a:0`), excluding unused secondary audio tracks. */
+  /** Duration and container-relative start offset of primary audio (`0:a:0`), excluding unused secondary tracks. */
   audioDurationSec?: number;
+  audioStartSec?: number;
   rotation?: number;
   width: number;
   height: number;
@@ -200,10 +201,7 @@ export async function buildEditorSrt(
           signal?.throwIfAborted();
         }
       }
-      const videoDur = probe?.videoDurationSec ?? probe?.durationSec;
-      const useOriginalAudio = keepClipAudio && Boolean(probe?.hasAudio) && clip.muted !== true;
-      const audioDur = useOriginalAudio ? (probe?.audioDurationSec ?? probe?.durationSec) : 0;
-      const measured = Math.max(videoDur && videoDur > 0 ? videoDur : 0, audioDur && audioDur > 0 ? audioDur : 0);
+      const measured = probe ? probeClipEndSec(probe, clip, keepClipAudio) : 0;
       if (probe && measured > 0) {
         sourceProbes.set(file, probe);
         durations.push(measured);
@@ -323,7 +321,8 @@ export async function probeMedia(filePath: string, signal?: AbortSignal, allowed
     durationSec,
     ...(Number.isFinite(videoDurationSec) && videoDurationSec > 0 ? { videoDurationSec,
       videoStartSec: Number(videoStream?.start_time) - Number(parsed.format?.start_time) || 0 } : {}),
-    ...(Number.isFinite(audioDurationSec) && audioDurationSec > 0 ? { audioDurationSec } : {}),
+    ...(Number.isFinite(audioDurationSec) && audioDurationSec > 0 ? { audioDurationSec,
+      audioStartSec: Number(audioStream?.start_time) - Number(parsed.format?.start_time) || 0 } : {}),
     ...(rotation && { rotation }),
     width: videoStream?.width ?? 0, height: videoStream?.height ?? 0,
     hasAudio: Boolean(audioStream), hasVideo: Boolean(videoStream),
@@ -638,7 +637,8 @@ export async function stitchClips(options: StitchOptions): Promise<StitchResult>
       const useOriginalAudio = keepClipAudio && probe.hasAudio && clip.muted !== true;
       const videoEnd = (probe.videoDurationSec ?? probe.durationSec) + (probe.videoStartSec ?? 0);
       // A trim can keep sound past the last frame, which then stays on screen. Transitions cut at the picture.
-      const end = trimSourceDur !== undefined && useOriginalAudio && !hasTransitions ? Math.max(videoEnd, probe.audioDurationSec ?? probe.durationSec) : videoEnd;
+      const end = trimSourceDur !== undefined && useOriginalAudio && !hasTransitions
+        ? Math.max(videoEnd, probe.audioDurationSec ? probe.audioDurationSec + (probe.audioStartSec ?? 0) : probe.durationSec) : videoEnd;
       const available = end - Math.max(0, clip.trimStartSec ?? 0);
       let seconds = Math.min(Math.max(0, available) / speed, requested ?? Infinity);
       let frames: number | undefined;

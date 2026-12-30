@@ -7,7 +7,7 @@ import { test, type TestContext } from 'node:test';
 import { promisify } from 'node:util';
 import type { AssetRef, CanvasDocument, CanvasNode } from '../shared/types.ts';
 import { exportProjectZip, importCanvasFromZip } from '../server/projects/archive.ts';
-import { alignSequentialAudioTracks } from '../server/media/ffmpeg.ts';
+import { alignSequentialAudioTracks, ffmpegMedia } from '../server/media/ffmpeg.ts';
 import { orderIndexedVoiceovers } from '../server/workflows/editor-shots.ts';
 import { createServer } from './fixtures/server.ts';
 import { makeValidPng, makeValidWav } from './fixtures/media.ts';
@@ -485,4 +485,163 @@ test('#940 regression: pre-timed voiceovers advance SFX fallback cursor so extra
   const sfxStarts = aligned.filter(track => track.role === 'sfx').map(track => track.startSec);
   assert.deepEqual(sfxStarts, [0, 2], 'second SFX beyond clip slots must fall back to narration end (2s), not 0s');
 });
+
+test('#940 regression: full-range trim preserves delayed primary audio (1.05s start, 0.45s dur) while ignoring unused secondary audio', async t => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'editor-delayed-audio-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+
+  const delayedClip = path.join(root, 'delayed-audio.mp4');
+  const nextClip = path.join(root, 'next.mp4');
+  const outMp4 = path.join(root, 'out.mp4');
+  await exec('ffmpeg', [
+    '-y',
+    '-f', 'lavfi', '-i', 'color=c=red:s=160x90:d=1:r=24',
+    '-itsoffset', '1.05', '-f', 'lavfi', '-i', 'sine=frequency=440:duration=0.45:sample_rate=44100',
+    '-f', 'lavfi', '-i', 'sine=frequency=700:duration=3:sample_rate=44100',
+    '-map', '0:v:0', '-map', '1:a:0', '-map', '2:a:0',
+    '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-b:a', '128k',
+    delayedClip,
+  ]);
+  await exec('ffmpeg', [
+    '-y', '-f', 'lavfi', '-i', 'color=c=blue:s=160x90:d=1:r=24',
+    '-f', 'lavfi', '-i', 'anullsrc=channel_layout=stereo:sample_rate=44100:duration=1',
+    '-map', '0:v:0', '-map', '1:a:0', '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-c:a', 'aac', nextClip,
+  ]);
+
+  const probe = await ffmpegMedia.probeMedia(delayedClip);
+  const fullRangeEnd = (probe.audioDurationSec ?? 0) + (probe.audioStartSec ?? 0);
+  assert.ok(fullRangeEnd >= 1.45 && fullRangeEnd <= 1.6, `expected primary audio end ~1.5s, got ${fullRangeEnd}`);
+
+  await ffmpegMedia.stitchClips({
+    clips: [
+      { path: delayedClip, trimStartSec: 0, trimEndSec: probe.durationSec },
+      { path: nextClip, muted: true, trimStartSec: 0, trimEndSec: 1 },
+    ],
+    outputPath: outMp4,
+    width: 160,
+    height: 90,
+    fps: 24,
+    keepClipAudio: true,
+  });
+
+  const renderedProbe = await ffmpegMedia.probeMedia(outMp4);
+  const renderedDur = renderedProbe.videoDurationSec ?? renderedProbe.durationSec;
+  assert.ok(renderedDur >= 2.4 && renderedDur <= 2.65, `expected ~2.5s export (1.5s delayed audio + 1s next clip, ignoring 3s secondary), got ${renderedDur}`);
+
+  const { stdout: pcm } = await exec('ffmpeg', [
+    '-v', 'error', '-i', outMp4, '-f', 's16le', '-ac', '1', '-ar', '8000', 'pipe:1',
+  ], { encoding: 'buffer', maxBuffer: 20 * 1024 * 1024 });
+  assert.equal(toneAudible(pcm, 1.2, 440), true, 'delayed primary audio recording (440Hz at 1.05..1.50s) must remain audible');
+  assert.equal(toneAudible(pcm, 1.8, 440), false, 'delayed primary audio must end before shot 2');
+});
+
+test('#940 regression: late-starting video (0.75s offset) keeps shot 2 dialogue and caption aligned with rendered picture when enabled and muted', async t => {
+  const { server, root, clipBytes, seedAsset, stitchCanvas } = await setupRenderFixture(t);
+  const baseTmp = path.join(root, 'base-late.mp4');
+  const lateVid = path.join(root, 'late-vid-075.mp4');
+  await exec('ffmpeg', [
+    '-y',
+    '-f', 'lavfi', '-i', 'color=c=red:s=160x90:d=2.04:r=24',
+    '-f', 'lavfi', '-i', 'sine=frequency=300:duration=2.79:sample_rate=44100',
+    '-map', '0:v:0', '-map', '1:a:0', '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-c:a', 'aac', baseTmp,
+  ]);
+  await exec('ffmpeg', [
+    '-y', '-itsoffset', '0.75', '-i', baseTmp, '-i', baseTmp, '-map', '0:v:0', '-map', '1:a:0', '-c', 'copy', lateVid,
+  ]);
+  const lateProbe = await ffmpegMedia.probeMedia(lateVid);
+  assert.ok((lateProbe.videoStartSec ?? 0) >= 0.7, `expected videoStartSec >= 0.7, got ${lateProbe.videoStartSec}`);
+  const lateBytes = await readFile(lateVid);
+
+  for (const keepClipAudio of [true, false]) {
+    const { project, canvas } = await server.store.createProject({ name: `Late Vid keep=${keepClipAudio}` });
+    const vid1 = await seedAsset(project.id, project.rootDir, 'assets/videos/v1.mp4', lateBytes, {
+      kind: 'video', name: 'v1.mp4', durationSec: lateProbe.durationSec,
+    });
+    const vid2 = await seedAsset(project.id, project.rootDir, 'assets/videos/v2.mp4', clipBytes, { kind: 'video', name: 'v2.mp4' });
+    const voice2 = await seedAsset(project.id, project.rootDir, 'assets/audio/v2.wav', makeToneWav(900, 0.5), {
+      kind: 'audio', name: 'v2.wav', durationSec: 0.5, role: 'voiceover',
+    });
+    const nodes: CanvasNode[] = [
+      {
+        id: 'script-1', type: 'script', position: { x: 0, y: 0 },
+        data: {
+          label: 'Late Vid Script', nodeType: 'script', status: 'completed',
+          scriptShots: [
+            { id: 's1', index: 0, title: 'Shot 1', scene: '1', visualPrompt: '1', durationSec: lateProbe.durationSec, dialogue: '', videoNodeId: 'vid-1' },
+            { id: 's2', index: 1, title: 'Shot 2', scene: '2', visualPrompt: '2', durationSec: 1, dialogue: 'Late Vid Shot Two', videoNodeId: 'vid-2', audioNodeId: 'aud-2' },
+          ],
+        },
+      },
+      { id: 'vid-1', type: 'video', position: { x: 100, y: 0 }, data: { label: 'Clip 1', nodeType: 'video', status: 'completed', outputAssets: [vid1] } },
+      { id: 'vid-2', type: 'video', position: { x: 200, y: 0 }, data: { label: 'Clip 2', nodeType: 'video', status: 'completed', outputAssets: [vid2] } },
+      { id: 'aud-2', type: 'audio', position: { x: 200, y: 200 }, data: { label: 'Voice 2', nodeType: 'audio', status: 'completed', audioTrackKind: 'voiceover', outputAssets: [voice2] } },
+      { id: 'editor', type: 'editor', position: { x: 400, y: 0 }, data: { label: 'Editor', nodeType: 'editor', status: 'idle', width: 160, height: 90, aspectRatio: '16:9', keepClipAudio } },
+    ];
+    const edges: CanvasDocument['edges'] = [
+      { id: 'e-s-ed', source: 'script-1', target: 'editor' },
+      { id: 'e-v1-ed', source: 'vid-1', target: 'editor' },
+      { id: 'e-v2-ed', source: 'vid-2', target: 'editor' },
+      { id: 'e-a2-ed', source: 'aud-2', target: 'editor' },
+    ];
+    const updated = await server.store.updateCanvas(project.id, canvas.id, { nodes, edges });
+    const { srt, pcm } = await inspectRenderedMp4(await stitchCanvas(project.id, updated, { nodeId: 'editor', keepClipAudio }));
+
+    assert.match(srt, /00:00:02,7\d\d -->/, `keepClipAudio=${keepClipAudio}: caption must start near 2.79s, got:\n${srt}`);
+    assert.equal(toneAudible(pcm, 2.15, 900), false, `keepClipAudio=${keepClipAudio}: shot 2 narration must NOT play early at 2.15s over shot 1`);
+    assert.equal(toneAudible(pcm, 2.95, 900), true, `keepClipAudio=${keepClipAudio}: shot 2 narration must play at ~2.79s with shot 2 picture`);
+  }
+});
+
+test('#940 regression: 3s Matroska clip with video starting 1s or 2s late keeps shot 2 dialogue and caption aligned without double-adding offset', async t => {
+  const { server, root, clipBytes, seedAsset, stitchCanvas } = await setupRenderFixture(t);
+
+  for (const offsetSec of [1, 2]) {
+    const mkvPath = path.join(root, `late-mkv-${offsetSec}.mkv`);
+    await exec('ffmpeg', [
+      '-y',
+      '-f', 'lavfi', '-itsoffset', String(offsetSec), '-i', `color=c=red:s=160x90:d=${3 - offsetSec}:r=24`,
+      '-f', 'lavfi', '-i', 'sine=frequency=300:duration=3:sample_rate=44100',
+      '-map', '0:v:0', '-map', '1:a:0', '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-c:a', 'aac',
+      mkvPath,
+    ]);
+    const mkvBytes = await readFile(mkvPath);
+
+    for (const keepClipAudio of [true, false]) {
+      const { project, canvas } = await server.store.createProject({ name: `MKV off=${offsetSec} keep=${keepClipAudio}` });
+      const vid1 = await seedAsset(project.id, project.rootDir, `assets/videos/v1-${offsetSec}.mkv`, mkvBytes, { kind: 'video', name: `v1-${offsetSec}.mkv` });
+      const vid2 = await seedAsset(project.id, project.rootDir, 'assets/videos/v2.mp4', clipBytes, { kind: 'video', name: 'v2.mp4' });
+      const voice2 = await seedAsset(project.id, project.rootDir, 'assets/audio/v2.wav', makeToneWav(900, 0.5), {
+        kind: 'audio', name: 'v2.wav', durationSec: 0.5, role: 'voiceover',
+      });
+      const nodes: CanvasNode[] = [
+        {
+          id: 'script-1', type: 'script', position: { x: 0, y: 0 },
+          data: {
+            label: 'MKV Script', nodeType: 'script', status: 'completed',
+            scriptShots: [
+              { id: 's1', index: 0, title: 'Shot 1', scene: '1', visualPrompt: '1', durationSec: 3, dialogue: '', videoNodeId: 'vid-1' },
+              { id: 's2', index: 1, title: 'Shot 2', scene: '2', visualPrompt: '2', durationSec: 1, dialogue: 'MKV Shot Two', videoNodeId: 'vid-2', audioNodeId: 'aud-2' },
+            ],
+          },
+        },
+        { id: 'vid-1', type: 'video', position: { x: 100, y: 0 }, data: { label: 'Clip 1', nodeType: 'video', status: 'completed', outputAssets: [vid1] } },
+        { id: 'vid-2', type: 'video', position: { x: 200, y: 0 }, data: { label: 'Clip 2', nodeType: 'video', status: 'completed', outputAssets: [vid2] } },
+        { id: 'aud-2', type: 'audio', position: { x: 200, y: 200 }, data: { label: 'Voice 2', nodeType: 'audio', status: 'completed', audioTrackKind: 'voiceover', outputAssets: [voice2] } },
+        { id: 'editor', type: 'editor', position: { x: 400, y: 0 }, data: { label: 'Editor', nodeType: 'editor', status: 'idle', width: 160, height: 90, aspectRatio: '16:9', keepClipAudio } },
+      ];
+      const edges: CanvasDocument['edges'] = [
+        { id: 'e-s-ed', source: 'script-1', target: 'editor' },
+        { id: 'e-v1-ed', source: 'vid-1', target: 'editor' },
+        { id: 'e-v2-ed', source: 'vid-2', target: 'editor' },
+        { id: 'e-a2-ed', source: 'aud-2', target: 'editor' },
+      ];
+      const updated = await server.store.updateCanvas(project.id, canvas.id, { nodes, edges });
+      const { srt, pcm } = await inspectRenderedMp4(await stitchCanvas(project.id, updated, { nodeId: 'editor', keepClipAudio }));
+
+      assert.match(srt, /00:00:03,0\d\d -->/, `MKV offset=${offsetSec} keep=${keepClipAudio}: caption must start near 3.0s, got:\n${srt}`);
+      assert.equal(toneAudible(pcm, 3.2, 900), true, `MKV offset=${offsetSec} keep=${keepClipAudio}: shot 2 dialogue must play at ~3.0s`);
+    }
+  }
+});
+
 

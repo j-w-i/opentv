@@ -4,6 +4,26 @@ import type { MediaProbeResult, StitchClipInput } from './ffmpeg.ts';
 const IMAGE_EXTENSIONS = new Set(['.png', '.jpg', '.jpeg', '.webp', '.gif', '.avif', '.bmp']);
 
 /**
+ * Computes a probed clip's playable end timestamp relative to container start,
+ * accounting for stream start offsets without double-adding them on containers
+ * (such as Matroska) where only container duration is reported.
+ */
+export function probeClipEndSec(
+  probe: MediaProbeResult,
+  clip: Pick<StitchClipInput, 'muted'>,
+  keepClipAudio = true,
+): number {
+  const videoEnd = probe.videoDurationSec && probe.videoDurationSec > 0
+    ? probe.videoDurationSec + (probe.videoStartSec ?? 0)
+    : probe.durationSec;
+  const useOriginalAudio = keepClipAudio && probe.hasAudio && clip.muted !== true;
+  const audioEnd = useOriginalAudio && probe.audioDurationSec && probe.audioDurationSec > 0
+    ? probe.audioDurationSec + (probe.audioStartSec ?? 0)
+    : 0;
+  return Math.max(videoEnd > 0 ? videoEnd : 0, audioEnd > 0 ? audioEnd : 0);
+}
+
+/**
  * Resolves the effective playback duration of a stitch clip so sequential audio
  * planning and alignment stay consistent with the actual footage rendered by ffmpeg.
  */
@@ -21,10 +41,7 @@ export async function resolveClipPlaybackDurationSec(
   let availableDur: number | undefined;
   try {
     const probe = await probeFn(clip.path, options.signal);
-    const videoDur = probe.videoDurationSec ?? probe.durationSec;
-    const useOriginalAudio = keepClipAudio && probe.hasAudio && clip.muted !== true;
-    const audioDur = useOriginalAudio ? (probe.audioDurationSec ?? probe.durationSec) : 0;
-    const measured = Math.max(videoDur > 0 ? videoDur : 0, audioDur > 0 ? audioDur : 0);
+    const measured = probeClipEndSec(probe, clip, keepClipAudio);
     if (measured > 0) availableDur = measured;
   } catch {
     // fail-open: fall back to stored clip metadata when media probing is unavailable
