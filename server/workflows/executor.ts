@@ -1761,7 +1761,7 @@ export class WorkflowExecutor {
     const receipt = new ExecutionReceipt(project.rootDir, canvasId, nodeId);
     const currentOrder = outstandingVideoOrder(project, canvasId, nodeId)?.id === order.id;
     const { loadVideoResult, saveVideoOutputs, restoredVideoPatch, deliveredVideoTake, recordVideoOrder, videoRecovery } = await import('./media-batches.ts');
-    const { buffer, attached, failureMessage } = await loadVideoResult(this.store, projectId, order,
+    const { buffer, buffers, attached, failureMessage } = await loadVideoResult(this.store, projectId, order,
       this.providers.recoverVideo.bind(this.providers), this.jobs.get(order.jobId ?? order.id)?.videoTask, !!workflow?.manual, signal, workflow?.locale);
     if (!buffer && order.status === 'failed' && currentOrder) return { ...await restoreOrderFailure(this.store, project, order,
       failureMessage ?? `Cloud video task ${order.taskId} failed. / 云端视频任务（${order.taskId}）未成功。`,
@@ -1774,9 +1774,11 @@ export class WorkflowExecutor {
     const history = node.data.takeHistory ?? [];
     let canvas = current;
     const index = history.findIndex(take => take.id === order.take.id);
+    let ownOutputAssets: AssetRef[] | undefined;
     if (index < 0 || (attached && !order.supersededBy)) {
       const { outputAssets, outputMetadataSource } = attached ?? await saveVideoOutputs(this.store, projectId, canvasId, nodeId, order.take,
-        [{ buffer: buffer!, mimeType: 'video/mp4' }]);
+        (buffers ?? [buffer!]).map(buf => ({ buffer: buf, mimeType: 'video/mp4' })));
+      ownOutputAssets = outputAssets;
       const recovery = order.fal ? falBatchRecovery(project, order, node) : videoRecovery(project, order, node, this.store.mediaBatches);
       canvas = await this.setNodeStatus(projectId, canvasId, nodeId,
         recovery.historyOnly ? existing => existing.data.status ?? 'idle' : 'completed',
@@ -1786,9 +1788,11 @@ export class WorkflowExecutor {
     }
     const saved = deliveredVideoTake(canvas, order, this.store.mediaBatches);
     const keepOutput = order.batch || order.fal || (this.store.mediaBatches && order.compatible?.protocol === 'sync-lipsync');
-    const take = keepOutput && saved ? { ...saved, outputAssets: saved.outputAssets?.slice(-1) } : order.take;
-    await receipt.finishRecovered(order.jobId ?? order.id, order.completionDigest);
-    await recordVideoOrder(this.store, projectId, { ...order, status: 'saved', waitTimedOut: undefined, take });
+    const savedAssets = order.fal ? (ownOutputAssets ?? saved?.outputAssets) : saved?.outputAssets?.slice(-1);
+    const take = keepOutput && saved ? { ...saved, outputAssets: savedAssets } : order.take;
+    const partialFalBatch = Boolean(order.fal && !order.supersededBy && order.fal.index + 1 < order.fal.total);
+    await receipt.finishRecovered(order.jobId ?? order.id, partialFalBatch ? undefined : order.completionDigest);
+    await recordVideoOrder(this.store, projectId, { ...order, status: 'saved', take });
     return { status: 'saved', canvas };
   }
 
@@ -1983,6 +1987,7 @@ export class WorkflowExecutor {
     let supersededOrder: VideoOrder | undefined; // Marked once the new order is accepted, with or without a receipt.
     const markSuperseded = async () => { if (supersededOrder) await recordVideoOrder(this.store, project.id, { ...supersededOrder, supersededBy: jobId }); supersededOrder = undefined; };
     let videoMetadataSource: NodeTake['outputMetadataSource'];
+    let lastVideoBatchRefs: AssetRef[] | undefined;
     const setVideoOrder = async (order: VideoOrder) => {
       await recordVideoOrder(this.store, project.id, order);
       videoOrder = order;
@@ -2105,7 +2110,7 @@ export class WorkflowExecutor {
               manual: manualMedia, locale: options.locale });
           const { taskId } = order;
           if (result.status === 'failed') job = { ...job, videoTask: { taskId, workspaceId, status: 'failed', actualCostUsd: order.actualCostUsd } };
-          const continueFal = Boolean(result.canvas && shouldContinueFalBatch(order, switched, requestedCount));
+          const continueFal = Boolean(result.status === 'saved' && result.canvas && shouldContinueFalBatch(order, switched, requestedCount));
           if (('retry' in result && result.retry) || continueFal) {
             job = this.upsertJob({ ...job, videoTask: undefined });
             recovering = undefined;
@@ -2113,11 +2118,16 @@ export class WorkflowExecutor {
               ? { project: (latest = await this.store.getProject(project.id)), canvas: result.canvas!, node: result.canvas!.nodes.find(n => n.id === nodeId)! }
               : 'retry' in result && result.detached ? result.retry : undefined;
             if (retryTarget) {
+              const retryExtraPrompt = state?.prompt ?? (continueFal && !pending && !guarded &&
+                retryTarget.project.adaptationMeta && retryTarget.project.tags?.includes('adaptation') &&
+                !options.overrides?.model && !options.overrides?.mode && this.providers.reviewVideo
+                ? priorState(retryTarget.canvas, nodeId)?.prompt : undefined);
+              const imageRejected = 'code' in result && result.code === inputImageCode;
               ({ project, canvas, requestedNode, effectiveNode, requiredProviderId, inputs, validationContext,
                 editModel, combinedPrompt, reviewInputs, imageInputs, rejectedImage } = await refreshVideoRetry(
-                this.store, this.providers, options, retryTarget, order, controller.signal, state?.prompt,
+                this.store, this.providers, options, retryTarget, order, controller.signal, retryExtraPrompt,
                 (p, c, n) => this.prepareAndValidateNodeInputs(p, c, n, undefined, controller.signal, options.canAccessProject,
-                  options.referenceReviews?.get(nodeId), { trace })));
+                  options.referenceReviews?.get(nodeId), { trace }), imageRejected));
             }
             if (this.store.mediaBatches) project = await this.store.getProject(project.id);
             break recheck;
@@ -2610,7 +2620,10 @@ export class WorkflowExecutor {
                 ...makeTake(modelId), providerId: task.compatible?.providerId ?? 'opendesign-account',
                 upscaleNeedsReview: task.compatible?.upscaleNeedsReview, costUsd: actualCostUsd ?? estimatedCostUsd,
               };
-              const built = buildFalVideoOrder({ ...task, ...draft, take }, falUrls, falBatchId, batchIdx, batchCount);
+              const built = buildFalVideoOrder(
+                { ...task, ...draft, take }, falUrls, falBatchId, batchIdx, batchCount,
+                batchIdx === startIdx ? supersededOrder?.id : undefined,
+              );
               if (built.rejectedProvisional) {
                 job = this.upsertJob({ ...job, videoDispatch: undefined, videoTask: undefined });
                 await recordVideoOrder(this.store, project.id, built.order);
@@ -2619,7 +2632,7 @@ export class WorkflowExecutor {
               }
               job = this.upsertJob({ ...job, videoDispatch: undefined, videoTask: { taskId, workspaceId, status, actualCostUsd } });
               const acceptedOrder: VideoOrder = videoBatch?.receipt(built.order) ?? built.order;
-              if (acceptedOrder.batch) supersededOrder = undefined;
+              if (acceptedOrder.batch || (acceptedOrder.fal && acceptedOrder.taskId)) supersededOrder = undefined;
               else if (built.shouldSupersede) await markSuperseded();
               await setVideoOrder(acceptedOrder);
             },
@@ -2681,13 +2694,14 @@ export class WorkflowExecutor {
           );
           videoMetadataSource = savedVideo.outputMetadataSource;
           const batchRefs = savedVideo.outputAssets;
+          lastVideoBatchRefs = batchRefs;
           savedRefs.push(...batchRefs);
 
           if (batchIdx < batchCount - 1 && videoOrder) {
             // Commit paid items before starting the next one so a later timeout
             // leaves exactly one recoverable order and no lost takes.
             await saveBatchTake({ outputAssets: batchRefs, outputMetadataSource: videoMetadataSource });
-            await recordVideoOrder(this.store, project.id, { ...videoOrder, status: 'saved', waitTimedOut: undefined,
+            await recordVideoOrder(this.store, project.id, { ...videoOrder, status: 'saved',
               ...((videoOrder.batch || videoOrder.fal) && { take: { ...videoOrder.take, outputAssets: batchRefs, outputMetadataSource: videoMetadataSource } }) });
             priorVideoTake ||= Boolean(videoOrder.batch || videoOrder.fal);
             videoOrder = undefined;
@@ -2997,8 +3011,8 @@ export class WorkflowExecutor {
           await recordVideoOrder(this.store, project.id, { ...videoOrder, batch: { ...metadata, awaitingDelivery: true } });
         } else {
           const sync = this.store.mediaBatches && videoOrder.compatible?.protocol === 'sync-lipsync';
-          const savedTake = videoOrder.fal ? { ...take, outputAssets: take.outputAssets?.slice(-1) } : take;
-          await recordVideoOrder(this.store, project.id, { ...videoOrder, status: 'saved', waitTimedOut: undefined, ...((sync || videoOrder.fal) && { take: savedTake }) });
+          const savedTake = videoOrder.fal ? { ...take, outputAssets: lastVideoBatchRefs ?? take.outputAssets } : take;
+          await recordVideoOrder(this.store, project.id, { ...videoOrder, status: 'saved', ...((sync || videoOrder.fal) && { take: savedTake }) });
         }
       } else {
         savedTakeCost = 0;
@@ -3036,6 +3050,7 @@ export class WorkflowExecutor {
       return { node: finalNode, canvas, job };
     } catch (cause) {
       if (supersededOrder && videoOrder?.fal && videoOrder.status === 'pending' && !videoOrder.taskId) {
+        // fail-open: replacement order already persists fal.replaces so settlement reconciles ancestors
         await markSuperseded().catch(() => {});
       }
       const queueStopped = Boolean(

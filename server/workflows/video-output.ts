@@ -90,7 +90,12 @@ export function restoredVideoPatch(data: CanvasNodeData, order: VideoOrder,
   const index = history.findIndex(take => take.id === order.take.id);
   const existing = history[index];
   outputAssets = existing?.outputAssets ?? outputAssets;
-  if (prior && outputAssets?.length === 1) outputAssets = [...prior, ...outputAssets];
+  if (prior?.length && outputAssets?.length) {
+    const priorIds = new Set(prior.map(asset => asset.id));
+    if ((order.fal || outputAssets.length === 1) && !outputAssets.some(asset => priorIds.has(asset.id))) {
+      outputAssets = [...prior, ...outputAssets];
+    }
+  }
   const takeHistory = index < 0 ? [...history, { ...order.take, outputMetadataSource, outputAssets }]
     : outputAssets === existing.outputAssets ? history : history.with(index, { ...existing, outputAssets });
   if (historyOnly) return {
@@ -99,10 +104,10 @@ export function restoredVideoPatch(data: CanvasNodeData, order: VideoOrder,
     ...(index < 0 && history.length > 0 && data.activeTakeIndex === undefined && { activeTakeIndex: history.length - 1 }),
   };
   const { durationSec, resolution } = order.take;
-  const preserveDraftSpec = order.compatible?.protocol.endsWith('-upscale') || order.compatible?.protocol === 'fal-video';
+  const isFalVideo = order.compatible?.protocol === 'fal-video';
   return {
-    ...(!preserveDraftSpec && durationSec !== undefined ? { durationSec } : {}),
-    ...(!preserveDraftSpec && resolution !== undefined ? { resolution } : {}),
+    ...(!order.compatible?.protocol.endsWith('-upscale') && !isFalVideo && durationSec !== undefined ? { durationSec } : {}),
+    ...(!isFalVideo && resolution !== undefined ? { resolution } : {}),
     outputAssets,
     takeHistory, activeTakeIndex: index < 0 ? history.length : index, lastCostUsd: order.take.costUsd,
     videoOrderCheck: undefined, errorMessage: undefined, stale: false, staleReason: undefined, staleSince: undefined,
@@ -137,7 +142,7 @@ export async function recordVideoOrder(store: ProjectStore, projectId: string, o
 // Only a manual single-node run may replay a submission without a task ID.
 export async function loadVideoResult(store: ProjectStore, projectId: string, order: VideoOrder,
   recover: NonNullable<ProviderGatewayLike['recoverVideo']>, task: WorkflowJob['videoTask'], manual: boolean, signal?: AbortSignal, locale?: string,
-): Promise<{ attached?: NodeTake; buffer?: Buffer; failureMessage?: string }> {
+): Promise<{ attached?: NodeTake; buffer?: Buffer; buffers?: Buffer[]; failureMessage?: string }> {
   const { canvasId, nodeId } = order;
   if (order.batch && !order.taskId) {
     if (task?.taskId && task.workspaceId === order.workspaceId) {
@@ -155,7 +160,7 @@ export async function loadVideoResult(store: ProjectStore, projectId: string, or
     if (order.status === 'saved') throw new NodeValidationError('Check the saved video in project assets.');
   }
   let failureMessage: string | undefined;
-  const buffer = await recover(order, async (status, cost, upscaleNeedsReview, message) => {
+  const recovered = await recover(order, async (status, cost, upscaleNeedsReview, message) => {
     if (upscaleNeedsReview) order.take.upscaleNeedsReview = true;
     failureMessage = message;
     if (message === inputImageCode) order.waitTimedOut = undefined;
@@ -168,7 +173,8 @@ export async function loadVideoResult(store: ProjectStore, projectId: string, or
       failureMessage = videoErrorCopy.videoSubmissionRefused[(await store.creationNames(locale)).locale];
     }
   }, signal);
-  return { buffer, failureMessage };
+  const buffers = Array.isArray(recovered) ? recovered : recovered ? [recovered] : undefined;
+  return { buffer: buffers?.[0], buffers, failureMessage };
 }
 
 export function intermediateTake(existing: CanvasNode, take: NodeTake, total: number) {

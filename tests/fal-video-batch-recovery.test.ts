@@ -8,7 +8,8 @@ import { clientProject, ProjectStore } from '../server/projects/store.ts';
 import { VideoPendingError, VideoRecoveryAccessError } from '../server/providers/errors.ts';
 import { createWorkflowProviderAdapter, ProviderService } from '../server/providers/store.ts';
 import { WorkflowExecutor } from '../server/workflows/executor.ts';
-import { VALID_MP4_BUFFER } from './fixtures/media.ts';
+import { restoredVideoPatch } from '../server/workflows/video-output.ts';
+import { makeValidPng, VALID_MP4_BUFFER } from './fixtures/media.ts';
 
 const baseUrl = 'https://queue.fal.example.invalid';
 const mediaBaseUrl = 'https://media.fal.example.invalid';
@@ -22,6 +23,8 @@ interface MockQueueRecord {
   status: 'IN_QUEUE' | 'IN_PROGRESS' | 'COMPLETED';
   error?: unknown;
   videoUrl: string;
+  videoUrls?: string[];
+  body?: Record<string, unknown>;
 }
 
 interface MockFalQueueOptions {
@@ -52,6 +55,7 @@ function createMockFalQueue(t: TestContext, handlers: MockFalQueueOptions = {}) 
       const num = posts.length + 1;
       const requestId = `fal-req-${num}`;
       const taskBase = `${baseUrl}/studio/requests/${requestId}`;
+      const parsedBody = typeof init.body === 'string' ? JSON.parse(init.body) as Record<string, unknown> : undefined;
       const record: MockQueueRecord = {
         requestId,
         statusUrl: `${taskBase}/status`,
@@ -59,6 +63,7 @@ function createMockFalQueue(t: TestContext, handlers: MockFalQueueOptions = {}) 
         cancelUrl: `${taskBase}/cancel`,
         status: 'COMPLETED',
         videoUrl: `${mediaBaseUrl}/clip-${num}.mp4`,
+        body: parsedBody,
       };
       posts.push(record);
       records.set(requestId, record);
@@ -101,6 +106,9 @@ function createMockFalQueue(t: TestContext, handlers: MockFalQueueOptions = {}) 
         throw new TypeError('fetch failed', { cause: Object.assign(new Error('connection reset'), { code: 'ECONNRESET' }) });
       }
       if (override) return override;
+      if (record.videoUrls?.length) {
+        return Response.json({ videos: record.videoUrls.map(u => ({ url: u })) });
+      }
       return Response.json({ video: { url: record.videoUrl } });
     }
 
@@ -441,4 +449,342 @@ test('Fal recovery enforces channel ownership and rejects changed credentials wi
     VideoRecoveryAccessError,
   );
   assert.equal(queue.calls.length, callsBefore, 'mismatched credentials must never contact Fal');
+});
+
+test('image-to-video 2-video Fal batch interrupted on first status poll finishes both takes with 2 POSTs and no false input_image_rejected', async t => {
+  const { projectId, canvasId, nodeId, session, reopen } = await setupFalProject(t, 2);
+  const frameAsset = await session.store.saveAssetBuffer(projectId, {
+    filename: 'first-frame.png',
+    buffer: makeValidPng(64, 64),
+    kind: 'image',
+    category: 'image',
+    mimeType: 'image/png',
+  });
+  await session.store.addNode(projectId, canvasId, {
+    id: 'img-frame',
+    type: 'image',
+    data: { label: 'Frame', status: 'completed', outputAssets: [frameAsset] },
+  });
+  await session.store.connectNodes(projectId, canvasId, {
+    source: 'img-frame',
+    target: nodeId,
+    targetHandle: 'first_frame',
+  });
+  await session.store.updateNode(projectId, canvasId, nodeId, {
+    data: { mode: 'image-to-video' },
+  });
+
+  let dropFirstPoll = true;
+  const queue = createMockFalQueue(t, {
+    onStatus: (record) => {
+      if (record.requestId === 'fal-req-1' && dropFirstPoll) {
+        dropFirstPoll = false;
+        return 'drop';
+      }
+      return undefined;
+    },
+  });
+
+  // Interrupt first status poll of take 1.
+  await assert.rejects(session.executor.runNode(projectId, canvasId, nodeId), /fetch failed/);
+  assert.equal(queue.posts.length, 1);
+
+  // Reopen and retry with the exact same unchanged image: recovers take 1 and finishes take 2 with no false rejection.
+  const reopened = await reopen();
+  const completed = await reopened.executor.runNode(projectId, canvasId, nodeId);
+  assert.equal(completed.job.status, 'completed');
+  assert.equal(queue.posts.length, 2, 'must finish with exactly 2 submissions (recover take 1 + generate take 2)');
+  assert.equal(completed.node.data.outputAssets?.length, 2);
+  assert.equal(completed.node.data.takeHistory?.length, 2);
+  assert.equal(completed.node.data.rejectedImage, undefined, 'must not save a false input_image_rejected on the node');
+  assert.equal(completed.node.data.errorCode, undefined);
+});
+
+for (const interruptRequest of [1, 2] as const) {
+  test(`multi-output Fal batch (2 URLs per POST) preserves all 4 assets when request ${interruptRequest} is interrupted and recovered`, async t => {
+    const { projectId, canvasId, nodeId, session, reopen } = await setupFalProject(t, 2);
+    let dropOnce = true;
+    const queue = createMockFalQueue(t, {
+      onPost: (postNum, record) => {
+        record.videoUrls = [
+          `${mediaBaseUrl}/clip-${postNum}-a.mp4`,
+          `${mediaBaseUrl}/clip-${postNum}-b.mp4`,
+        ];
+        return undefined;
+      },
+      onStatus: (record) => {
+        if (record.requestId === `fal-req-${interruptRequest}` && dropOnce) {
+          dropOnce = false;
+          return 'drop';
+        }
+        return undefined;
+      },
+    });
+
+    await assert.rejects(session.executor.runNode(projectId, canvasId, nodeId), /fetch failed/);
+    assert.equal(queue.posts.length, interruptRequest);
+
+    const reopened = await reopen();
+    const completed = await reopened.executor.runNode(projectId, canvasId, nodeId);
+    assert.equal(completed.job.status, 'completed');
+    assert.equal(queue.posts.length, 2, 'both requests must run exactly once across recovery');
+    assert.equal(completed.node.data.outputAssets?.length, 4, 'all 4 returned videos must be selected on the node');
+    assert.equal(new Set(completed.node.data.outputAssets!.map(a => a.id)).size, 4, 'all 4 assets must be distinct');
+  });
+}
+
+test('older uncertain Fal order reconciles cleanly via durable fal.replaces even if superseding write fails with storage error', async t => {
+  const { projectId, canvasId, nodeId, session, reopen } = await setupFalProject(t, 2);
+  const queue = createMockFalQueue(t, {
+    onPost: (postNum) => (postNum <= 2 ? 'drop' : undefined),
+  });
+
+  // 1. Original submission loses its response -> O1 pending with taskId=''.
+  await assert.rejects(session.executor.runNode(projectId, canvasId, nodeId), /fetch failed/);
+  const o1 = (await session.store.getProject(projectId)).videoOrders![0];
+  assert.equal(o1.status, 'pending');
+  assert.equal(o1.taskId, '');
+
+  // 2. Confirm replacement -> O2 loses its response too AND marking O1 superseded fails with EIO!
+  const reopened1 = await reopen();
+  const origAddCost = reopened1.store.addProjectCost.bind(reopened1.store);
+  t.mock.method(reopened1.store, 'addProjectCost', async (pid: string, delta: number, order?: Parameters<ProjectStore['addProjectCost']>[2]) => {
+    if (order?.id === o1.id && order.supersededBy) {
+      throw Object.assign(new Error('simulated disk EIO'), { code: 'EIO' });
+    }
+    return origAddCost(pid, delta, order);
+  });
+  await assert.rejects(
+    reopened1.executor.runNode(projectId, canvasId, nodeId, { confirmedVideoOrderId: o1.id }),
+    /fetch failed/,
+  );
+
+  // O1 still lacks supersededBy on disk, while O2 durably carries fal.replaces === o1.id.
+  const reopened2 = await reopen();
+  const ordersMid = (await reopened2.store.getProject(projectId)).videoOrders!;
+  assert.equal(ordersMid.find(o => o.id === o1.id)?.supersededBy, undefined);
+  const o2 = ordersMid.find(o => o.id !== o1.id)!;
+  assert.equal(o2.fal?.replaces, o1.id);
+
+  // 3. Confirming latest order O2 completes both videos AND atomically reconciles both O2 and O1.
+  const finished = await reopened2.executor.runNode(projectId, canvasId, nodeId, { confirmedVideoOrderId: o2.id });
+  assert.equal(finished.job.status, 'completed');
+  assert.equal(finished.node.data.outputAssets?.length, 2);
+  assert.equal(queue.posts.length, 4);
+
+  // 4. Reopen and verify O1 & O2 are superseded and the next ordinary run is NOT blocked.
+  const reopened3 = await reopen();
+  const ordersAfter = (await reopened3.store.getProject(projectId)).videoOrders!;
+  assert.ok(ordersAfter.find(o => o.id === o1.id)?.supersededBy, 'ancestor O1 must be reconciled as superseded');
+  assert.ok(ordersAfter.find(o => o.id === o2.id)?.supersededBy, 'direct predecessor O2 must be reconciled as superseded');
+
+  const ordinaryNext = await reopened3.executor.runNode(projectId, canvasId, nodeId);
+  assert.equal(ordinaryNext.job.status, 'completed');
+  assert.equal(ordinaryNext.node.data.outputAssets?.length, 2);
+  assert.equal(queue.posts.length, 6);
+});
+
+test('recovered Fal task reporting COMPLETED with error fails cleanly instead of silently submitting new paid items', async t => {
+  const { projectId, canvasId, nodeId, session, reopen } = await setupFalProject(t, 2);
+  let dropPoll = true;
+  const queue = createMockFalQueue(t, {
+    onStatus: (record) => {
+      if (record.requestId === 'fal-req-1' && dropPoll) {
+        dropPoll = false;
+        return 'drop';
+      }
+      return undefined;
+    },
+  });
+
+  await assert.rejects(session.executor.runNode(projectId, canvasId, nodeId), /fetch failed/);
+  assert.equal(queue.posts.length, 1);
+
+  // Remote Fal task subsequently reports COMPLETED with an error.
+  queue.records.get('fal-req-1')!.error = 'upstream safety failure';
+  const reopened = await reopen();
+  await assert.rejects(
+    reopened.executor.runNode(projectId, canvasId, nodeId),
+    /fal-req-1|failed/i,
+  );
+  assert.equal(queue.posts.length, 1, 'failed recovered Fal task must NEVER submit new paid items');
+  const persisted = (await reopened.store.getProject(projectId)).videoOrders!;
+  assert.equal(persisted[0].status, 'failed');
+});
+
+test('continuing a recovered Fal batch preserves the adaptation continuity prompt on remaining items', async t => {
+  const { session, reopen } = await setupFalProject(t, 2);
+  const { project, canvas } = await session.store.createProject({
+    name: 'Fal Adaptation Continuity',
+    tags: ['adaptation'],
+    adaptationMeta: { sourceAnalysisId: 'src', sourceTitle: 'title', runId: 'r1' },
+  });
+  const projectId = project.id;
+  const canvasId = canvas.id;
+  const priorClip = await session.store.saveAssetBuffer(projectId, {
+    filename: 'prior.mp4',
+    buffer: VALID_MP4_BUFFER,
+    kind: 'video',
+    category: 'video',
+    mimeType: 'video/mp4',
+  });
+  const shot1Id = 'adapt-shot-1-vid';
+  const shot2Id = 'adapt-shot-2-vid';
+  const odModel = 'opendesign:studio-video-v1';
+  await session.store.updateCanvas(projectId, canvasId, {
+    nodes: [
+      {
+        id: 'adapt-script',
+        type: 'script',
+        position: { x: 0, y: 0 },
+        data: {
+          nodeType: 'script',
+          label: 'script',
+          status: 'completed',
+          scriptShots: [
+            { id: 's1', index: 1, title: 'Shot 1', scene: 'room', sceneId: 'room', characters: ['hero'], handoff: 'reset', durationSec: 5, visualPrompt: 'v1', motionPrompt: 'm1', videoNodeId: shot1Id },
+            { id: 's2', index: 2, title: 'Shot 2', scene: 'room', sceneId: 'room', characters: ['hero'], handoff: 'continue', durationSec: 5, visualPrompt: 'v2', motionPrompt: 'm2', videoNodeId: shot2Id },
+          ],
+        },
+      },
+      {
+        id: shot1Id,
+        type: 'video',
+        position: { x: 100, y: 0 },
+        data: {
+          nodeType: 'video',
+          label: 'Shot 1',
+          status: 'completed',
+          model: odModel,
+          mode: 'text-to-video',
+          outputAssets: [priorClip],
+          adaptContinuity: { assetId: priorClip.id, status: 'observed', ending: 'hero holds lantern up' },
+        },
+      },
+      {
+        id: shot2Id,
+        type: 'video',
+        position: { x: 200, y: 0 },
+        data: {
+          nodeType: 'video',
+          label: 'Shot 2',
+          status: 'idle',
+          model: odModel,
+          prompt: 'camera pans right',
+          mode: 'text-to-video',
+          batchCount: 2,
+        },
+      },
+      {
+        id: 'adapt-editor',
+        type: 'editor',
+        position: { x: 400, y: 0 },
+        data: {
+          nodeType: 'editor',
+          label: 'Editor',
+          status: 'idle',
+          adaptProduction: {
+            imageModel: '',
+            videoModel: odModel,
+            audioModel: '',
+            audioSyncMode: 'native',
+            burnSubtitles: false,
+            directVideo: true,
+            autoFilmReview: true,
+            autoRetake: false,
+          },
+        },
+      },
+    ],
+    edges: [
+      { id: 'e1', source: shot1Id, target: 'adapt-editor' },
+      { id: 'e2', source: shot2Id, target: 'adapt-editor' },
+    ],
+  });
+
+  let dropPoll = true;
+  const queue = createMockFalQueue(t, {
+    onStatus: (record) => (record.requestId === 'fal-req-1' && dropPoll ? (dropPoll = false, 'drop') : undefined),
+  });
+  const makeExecutorWithReviewer = async () => {
+    const s = await reopen();
+    const adapter = createWorkflowProviderAdapter(s.service);
+    adapter.reviewVideo = async () => 'ok';
+    const exec = new WorkflowExecutor(s.store, adapter);
+    t.after(() => exec.close());
+    return exec;
+  };
+
+  const exec1 = await makeExecutorWithReviewer();
+  await assert.rejects(exec1.runNode(projectId, canvasId, shot2Id), /fetch failed/);
+  assert.equal(queue.posts.length, 1);
+  const firstPrompt = String(queue.posts[0].body?.prompt ?? '');
+  assert.match(firstPrompt, /hero holds lantern up/);
+
+  const exec2 = await makeExecutorWithReviewer();
+  const done = await exec2.runNode(projectId, canvasId, shot2Id);
+  assert.equal(done.job.status, 'completed');
+  assert.equal(queue.posts.length, 2, 'must resume existing batch instead of starting over');
+  assert.equal(queue.posts[1].body?.prompt, firstPrompt, 'take 2 must keep the exact continuity prompt');
+  assert.equal(done.node.data.outputAssets?.length, 2);
+});
+
+test('guarded retry with stable idempotencyKey resumes a partial Fal batch until all items are delivered, then blocks replay', async t => {
+  const { projectId, canvasId, nodeId, session, reopen } = await setupFalProject(t, 2);
+  let dropPoll = true;
+  const queue = createMockFalQueue(t, {
+    onStatus: (record) => (record.requestId === 'fal-req-1' && dropPoll ? (dropPoll = false, 'drop') : undefined),
+  });
+
+  const guardedOpts = { guarded: true, idempotencyKey: 'fal-guarded-batch-key' };
+  await assert.rejects(session.executor.runNode(projectId, canvasId, nodeId, guardedOpts), /fetch failed/);
+  assert.equal(queue.posts.length, 1);
+
+  // Guarded retry with the same idempotencyKey recovers item 0 and finishes item 1 instead of failing with "already completed".
+  const reopened = await reopen();
+  const completed = await reopened.executor.runNode(projectId, canvasId, nodeId, guardedOpts);
+  assert.equal(completed.job.status, 'completed');
+  assert.equal(completed.node.data.outputAssets?.length, 2);
+  assert.equal(queue.posts.length, 2);
+
+  // Once all items are delivered, replaying with the same idempotencyKey is blocked.
+  await assert.rejects(
+    reopened.executor.runNode(projectId, canvasId, nodeId, guardedOpts),
+    /already completed/i,
+  );
+  assert.equal(queue.posts.length, 2);
+});
+
+test('restoredVideoPatch restores resolution for upscale protocols while preserving draft spec for fal-video', () => {
+  const baseData = { label: 'Shot', nodeType: 'video' as const, status: 'idle' as const, durationSec: 5, resolution: '720p' };
+  const baseTake = { id: 't1', createdAt: '2026-01-01T00:00:00Z', modelId: 'm', prompt: 'p', durationSec: 8, resolution: '1080p' };
+  const asset = { id: 'a1', kind: 'video' as const, relativePath: 'assets/videos/a1.mp4', name: 'a1.mp4', createdAt: '' };
+
+  const upscalePatch = restoredVideoPatch(
+    baseData,
+    {
+      id: 'o-up', taskId: 't-up', canvasId: 'c1', nodeId: 'n1', accountHash: 'h', status: 'succeeded',
+      compatible: { providerId: 'runway', protocol: 'runway-video-upscale' },
+      take: baseTake,
+    },
+    [asset],
+    undefined,
+    { historyOnly: false },
+  );
+  assert.equal(upscalePatch.durationSec, undefined, 'upscale still preserves draft durationSec');
+  assert.equal(upscalePatch.resolution, '1080p', 'upscale must still restore resolution');
+
+  const falPatch = restoredVideoPatch(
+    baseData,
+    {
+      id: 'o-fal', taskId: 't-fal', canvasId: 'c1', nodeId: 'n1', accountHash: 'h', status: 'succeeded',
+      compatible: { providerId: 'fal', protocol: 'fal-video' },
+      take: baseTake,
+    },
+    [asset],
+    undefined,
+    { historyOnly: false },
+  );
+  assert.equal(falPatch.durationSec, undefined, 'fal-video preserves draft durationSec');
+  assert.equal(falPatch.resolution, undefined, 'fal-video preserves draft resolution');
 });

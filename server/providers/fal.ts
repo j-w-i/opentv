@@ -214,7 +214,10 @@ export async function generateFalMedia(opts: {
 
   opts.signal?.throwIfAborted();
   await opts.beforeSubmit?.();
-  opts.signal?.throwIfAborted();
+  if (opts.signal?.aborted) {
+    await opts.onSubmissionRejected?.();
+    opts.signal.throwIfAborted();
+  }
   markRemoteSubmission(opts.signal);
   const submitRes = await fetch(`${queueBase}/${modelId}`, {
     method: 'POST',
@@ -364,7 +367,7 @@ export async function recoverFalVideo(
   update: VideoOrderUpdate,
   signal?: AbortSignal,
   download: (url: string, options?: { signal?: AbortSignal }) => Promise<{ buffer: Buffer }> = downloadMediaOutput,
-): Promise<Buffer | undefined> {
+): Promise<Buffer | Buffer[] | undefined> {
   if (!order.taskId) return undefined;
   const queueBase = (provider?.baseUrl || DEFAULT_FAL_QUEUE_URL).trim().replace(/\/+$/, '');
   const expectedOrigin = URL.parse(queueBase)?.origin;
@@ -407,6 +410,11 @@ export async function recoverFalVideo(
   const resultJson = await res.json();
   const urls = extractFalOutputs(resultJson, 'video');
   if (!urls.length) throw new Error('fal completed without media output');
-  const downloaded = await download(urls[0], { signal });
-  return downloaded.buffer;
+  const buffers: Buffer[] = [];
+  for (const url of urls) {
+    signal?.throwIfAborted();
+    const downloaded = await download(url, { signal });
+    buffers.push(downloaded.buffer);
+  }
+  return buffers.length === 1 ? buffers[0] : buffers;
 }

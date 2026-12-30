@@ -6,11 +6,12 @@ export interface FalBatchResume {
   savedRefs: AssetRef[];
 }
 
-function savedOrderAsset(order: VideoOrder, node: CanvasNode): AssetRef | undefined {
+function savedOrderAssets(order: VideoOrder, node: CanvasNode): AssetRef[] | undefined {
   const history = node.data.takeHistory ?? [];
   const take = history.find(item => item.id === order.take.id);
   if (!take) return undefined;
-  return order.take.outputAssets?.at(-1) ?? take.outputAssets?.at(-1);
+  const assets = order.take.outputAssets?.length ? order.take.outputAssets : take.outputAssets;
+  return assets?.length ? assets : undefined;
 }
 
 /**
@@ -55,7 +56,13 @@ export function falBatchResumeState(
     batchId = last.fal.batchId;
   }
 
-  const batchOrders = orders.filter(o => o.fal?.batchId === batchId && !o.supersededBy && o.id !== supersededOrder?.id);
+  const replacingIds = new Set<string>();
+  for (let cur = supersededOrder; cur && !replacingIds.has(cur.id); ) {
+    replacingIds.add(cur.id);
+    const parentId = cur.fal?.replaces;
+    cur = parentId ? orders.find(o => o.id === parentId) : undefined;
+  }
+  const batchOrders = orders.filter(o => o.fal?.batchId === batchId && !o.supersededBy && !replacingIds.has(o.id));
   if (batchOrders.some(o => o.status === 'pending' || o.status === 'succeeded')) return undefined;
 
   const savedByIndex = new Map<number, VideoOrder>();
@@ -65,22 +72,24 @@ export function falBatchResumeState(
 
   const history = node.data.takeHistory ?? [];
   const savedRefs: AssetRef[] = [];
+  let completedItems = 0;
   let maxTakeIndex = -1;
   for (let index = 0; index < batchCount; index++) {
     const saved = savedByIndex.get(index);
     if (!saved) break;
-    const asset = savedOrderAsset(saved, node);
-    if (!asset) return undefined;
+    const assets = savedOrderAssets(saved, node);
+    if (!assets) return undefined;
     const takeIdx = history.findIndex(item => item.id === saved.take.id);
     if (takeIdx < 0) return undefined;
     maxTakeIndex = Math.max(maxTakeIndex, takeIdx);
-    savedRefs.push(asset);
+    savedRefs.push(...assets);
+    completedItems++;
   }
 
-  if (savedRefs.length === 0 || savedRefs.length >= batchCount) return undefined;
+  if (completedItems === 0 || completedItems >= batchCount) return undefined;
   // If a newer unrelated take was appended after this batch's completed takes, start fresh.
   if (maxTakeIndex >= 0 && maxTakeIndex < history.length - 1) return undefined;
-  return { batchId, startIndex: savedRefs.length, savedRefs };
+  return { batchId, startIndex: completedItems, savedRefs };
 }
 
 /**
@@ -107,16 +116,16 @@ export function falBatchRecovery(
   const prior: AssetRef[] = [];
   for (let index = 0; index < fal.index; index++) {
     const saved = savedByIndex.get(index);
-    const asset = saved && savedOrderAsset(saved, node);
-    if (!asset) return { historyOnly: false };
-    prior.push(asset);
+    const assets = saved && savedOrderAssets(saved, node);
+    if (!assets) return { historyOnly: false };
+    prior.push(...assets);
   }
   return { historyOnly: false, prior };
 }
 
 export function shouldContinueFalBatch(order: VideoOrder, switched: boolean, batchCount: number): boolean {
   return Boolean(
-    order.fal && !order.supersededBy && !switched &&
+    order.fal && order.status !== 'failed' && !order.supersededBy && !switched &&
     order.fal.total === batchCount && order.fal.index + 1 < batchCount,
   );
 }
@@ -127,13 +136,17 @@ export function buildFalVideoOrder(
   batchId: string,
   index: number,
   total: number,
+  replaces?: string,
 ): { order: VideoOrder; rejectedProvisional: boolean; shouldSupersede: boolean } {
   if (base.compatible?.protocol !== 'fal-video') {
     return { order: base, rejectedProvisional: false, shouldSupersede: true };
   }
-  const order: VideoOrder = { ...base, fal: { ...falUrls, batchId, index, total } };
+  const order: VideoOrder = {
+    ...base,
+    fal: { ...falUrls, batchId, index, total, ...(replaces ? { replaces } : {}) },
+  };
   if (!base.taskId && base.status === 'failed') {
     return { order: { ...order, status: 'failed', waitTimedOut: undefined }, rejectedProvisional: true, shouldSupersede: false };
   }
-  return { order, rejectedProvisional: false, shouldSupersede: Boolean(base.taskId) };
+  return { order, rejectedProvisional: false, shouldSupersede: false };
 }

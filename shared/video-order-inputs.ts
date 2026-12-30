@@ -36,6 +36,7 @@ declare module './types.ts' {
       batchId: string;
       index: number;
       total: number;
+      replaces?: string;
     };
   }
 }

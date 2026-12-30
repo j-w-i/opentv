@@ -32,20 +32,25 @@ export function settleVideoOrder(project: ProjectMetadata, order: VideoOrder, de
   }
   if (previous?.status === 'saved' || previous?.status === 'failed' || (previous?.status === 'succeeded' && order.status === 'pending')) return;
   if (previous?.status === 'succeeded' || order.status !== 'succeeded') deltaUsd = 0;
-  if ((order.taskId || order.supersededBy) && order.batch?.replaces) {
+  const replaces = order.batch?.replaces ?? order.fal?.replaces ?? previous?.fal?.replaces;
+  if ((order.taskId || order.supersededBy || (order.fal && order.status === 'saved')) && replaces) {
     // An unconfirmed replacement may itself be replaced before it has a task ID.
     const visited = new Set([order.id]);
-    let id: string | undefined = order.batch.replaces;
+    let id: string | undefined = replaces;
     while (id && !visited.has(id)) {
       visited.add(id);
       const ancestor = orders.find(o => o.id === id && o.canvasId === order.canvasId && o.nodeId === order.nodeId);
       if (!ancestor) break;
       ancestor.supersededBy ??= order.supersededBy ?? order.jobId ?? order.id;
-      id = ancestor.batch?.replaces;
+      id = ancestor.batch?.replaces ?? ancestor.fal?.replaces;
     }
   }
-  if (previous) orders[index] = { ...order, supersededBy: order.supersededBy ?? previous.supersededBy };
-  else orders.push(order);
+  const mergedFal = order.fal && previous?.fal?.replaces && !order.fal.replaces
+    ? { ...order.fal, replaces: previous.fal.replaces }
+    : order.fal;
+  const nextOrder = mergedFal !== order.fal ? { ...order, fal: mergedFal } : order;
+  if (previous) orders[index] = { ...nextOrder, supersededBy: nextOrder.supersededBy ?? previous.supersededBy };
+  else orders.push(nextOrder);
   return deltaUsd;
 }
 
