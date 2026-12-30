@@ -9,6 +9,7 @@ import type { VideoOrder } from '../../shared/types.ts';
 export type VideoReceipt = Pick<VideoOrder, 'taskId' | 'taskUrl' | 'compatible' | 'waitTimedOut' | 'workspaceId' | 'accountHash' | 'status' | 'actualCostUsd'> & {
   modelId: string;
   estimatedCostUsd?: number;
+  falUrls?: { statusUrl: string; responseUrl: string };
 };
 export type VideoOrderUpdate = (status: 'succeeded' | 'failed' | 'pending', cost?: number, upscaleNeedsReview?: true, failureMessage?: string) => Promise<void>;
 

@@ -30,6 +30,13 @@ declare module './types.ts' {
       awaitingDelivery?: boolean;
     };
     replacementAttempts?: Record<string, string>;
+    fal?: {
+      statusUrl?: string;
+      responseUrl?: string;
+      batchId: string;
+      index: number;
+      total: number;
+    };
   }
 }
 

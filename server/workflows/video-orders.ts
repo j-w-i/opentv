@@ -39,8 +39,8 @@ export function videoConfirmation(latest: ProjectMetadata, canvas: CanvasDocumen
   order: VideoOrder | undefined, supersede: boolean, batches: boolean, guarded: boolean,
   confirmation: string | undefined) {
   const nodeId = requestedNode.id;
-  const last = supersede && batches ? order : latest.videoOrders?.findLast(o =>
-    o.canvasId === canvas.id && o.nodeId === nodeId && (!batches || visibleVideoOrder(o)));
+  const last = supersede && (batches || order?.fal) ? order : latest.videoOrders?.findLast(o =>
+    o.canvasId === canvas.id && o.nodeId === nodeId && ((!batches && !o.fal) || visibleVideoOrder(o)));
   if (confirmation && (confirmation !== last?.id || last.supersededBy ||
     (isVideoEditOrder(last) && !last.waitTimedOut && !supersede))) {
     return 'changed';

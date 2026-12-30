@@ -99,9 +99,10 @@ export function restoredVideoPatch(data: CanvasNodeData, order: VideoOrder,
     ...(index < 0 && history.length > 0 && data.activeTakeIndex === undefined && { activeTakeIndex: history.length - 1 }),
   };
   const { durationSec, resolution } = order.take;
+  const preserveDraftSpec = order.compatible?.protocol.endsWith('-upscale') || order.compatible?.protocol === 'fal-video';
   return {
-    ...(!order.compatible?.protocol.endsWith('-upscale') && durationSec !== undefined ? { durationSec } : {}),
-    ...(resolution !== undefined ? { resolution } : {}),
+    ...(!preserveDraftSpec && durationSec !== undefined ? { durationSec } : {}),
+    ...(!preserveDraftSpec && resolution !== undefined ? { resolution } : {}),
     outputAssets,
     takeHistory, activeTakeIndex: index < 0 ? history.length : index, lastCostUsd: order.take.costUsd,
     videoOrderCheck: undefined, errorMessage: undefined, stale: false, staleReason: undefined, staleSince: undefined,

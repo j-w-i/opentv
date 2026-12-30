@@ -11,6 +11,10 @@ export function settleVideoOrder(project: ProjectMetadata, order: VideoOrder, de
     index = orders.findIndex(o => o.id === order.id && o.batch?.key === order.batch?.key);
     if (index < 0 && (order.taskId || order.status !== 'pending')) throw new Error('Video reservation changed.');
   }
+  if (order.fal && index < 0) {
+    index = orders.findIndex(o => o.id === order.id && o.fal?.batchId === order.fal?.batchId &&
+      o.accountHash === order.accountHash);
+  }
   const previous = orders[index];
   if (previous && previous.id !== order.id) {
     const Conflict = previous.compatible && previous.status === 'failed' ? FailedVideoOrderReplayError : Error;
@@ -19,6 +23,9 @@ export function settleVideoOrder(project: ProjectMetadata, order: VideoOrder, de
   if (previous?.batch && order.batch && (previous.batch.key !== order.batch.key ||
       previous.workspaceId !== order.workspaceId || previous.accountHash !== order.accountHash ||
       (previous.taskId && previous.taskId !== order.taskId))) throw new Error('Video task already recorded.');
+  if (previous?.fal && order.fal && previous.taskId && previous.taskId !== order.taskId) {
+    throw new Error('Video task already recorded.');
+  }
   if (previous?.status === 'saved' && previous.batch?.awaitingDelivery && order.status === 'saved') {
     delete previous.batch.awaitingDelivery;
     return 0;
@@ -43,7 +50,7 @@ export function settleVideoOrder(project: ProjectMetadata, order: VideoOrder, de
 }
 
 export function visibleVideoOrder(order: VideoOrder) {
-  return !(order.batch && !order.taskId && order.status === 'failed');
+  return !((order.batch || order.fal) && !order.taskId && order.status === 'failed');
 }
 
 // Recovery identity and guarded execution state stay on the server.
