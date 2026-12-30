@@ -15,7 +15,7 @@ import { toAssetRef } from '../projects/asset-paths.ts';
 import { GenerationTrace, generationStep } from '../generation-tracking.ts';
 import { markAssetAccessFailure } from '../media/asset-access.ts';
 import { isJobDispatched, isLocalOnlyDispatch, recordCancelledDispatched, summarizeWorkflowCancellation } from './cancellation.ts';
-import { omittedEditorVoiceovers, resolveEditorShots, type EditorShot } from './editor-shots.ts';
+import { omittedEditorVoiceovers, orderIndexedVoiceovers, resolveEditorShots, type EditorShot } from './editor-shots.ts';
 import { localizeTemplateInputs } from './template-inputs.ts';
 import { isOpenDesignVideoTake } from '../../shared/video-take.ts';
 import { BRAND } from '../../shared/brand.ts';
@@ -1437,7 +1437,7 @@ export class WorkflowExecutor {
       rawAudioTracks.length > 0 && !plannedUpstreamNodeIds && canonicalizeVideoMode(node.data.mode) !== 'reference-to-video'
         ? await ffmpegMedia.alignSequentialAudioTracks(
             clipsForTiming,
-            rawAudioTracks,
+            orderIndexedVoiceovers(rawAudioTracks),
           )
         : rawAudioTracks;
     const audioTracks = [...alignedAudioTracks, ...plannedAudioTracks];

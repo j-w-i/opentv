@@ -96,3 +96,12 @@ export function omittedEditorVoiceovers(
   }
   return omitted;
 }
+
+// Sequential alignment advances a shared voice cursor. Sort only indexed voice slots,
+// leaving unindexed recordings, music and sound effects in their original places.
+export function orderIndexedVoiceovers<T extends { role?: string; clipIndex?: number }>(tracks: T[]): T[] {
+  const isIndexedVoice = (track: T) => track.role === 'voiceover' && track.clipIndex !== undefined;
+  const voices = tracks.filter(isIndexedVoice).sort((a, b) => a.clipIndex! - b.clipIndex!);
+  let nextVoice = 0;
+  return tracks.map(track => (isIndexedVoice(track) ? voices[nextVoice++] : track));
+}

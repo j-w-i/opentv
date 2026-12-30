@@ -640,3 +640,96 @@ test('#940 regression: disconnected draft referencing a directly connected recor
   assert.equal(afterRender.srt, beforeRender.srt, 'adding a disconnected draft must leave captions unchanged');
   assert.equal(toneAudible(afterRender.pcm, 0.1, 400), true, 'adding a disconnected draft must not suppress directly connected 400Hz voice');
 });
+
+for (const audioOrder of [['c', 'b', 'a'], ['b', 'a', 'c']] as const) {
+  test(`#940 regression: imported ZIP preserves complete bound narration when recording nodes are in ${audioOrder.join(',')} order`, async t => {
+    const { server, clipBytes, seedAsset, stitchCanvas } = await setupBundleFixture(t);
+    const { project: srcProject, canvas: srcCanvas } = await server.store.createProject({ name: `Out-of-order ${audioOrder.join('')}` });
+
+    const vidA = await seedAsset(srcProject.id, srcProject.rootDir, 'assets/videos/va.mp4', clipBytes, {
+      kind: 'video', name: 'va.mp4', durationSec: 1,
+    });
+    const vidB = await seedAsset(srcProject.id, srcProject.rootDir, 'assets/videos/vb.mp4', clipBytes, {
+      kind: 'video', name: 'vb.mp4', durationSec: 1,
+    });
+    const vidC = await seedAsset(srcProject.id, srcProject.rootDir, 'assets/videos/vc.mp4', clipBytes, {
+      kind: 'video', name: 'vc.mp4', durationSec: 1,
+    });
+    const voiceA = await seedAsset(srcProject.id, srcProject.rootDir, 'assets/audio/va.wav', makeToneWav(400, 0.7), {
+      kind: 'audio', name: 'va.wav', durationSec: 0.7, role: 'voiceover',
+    });
+    const voiceB = await seedAsset(srcProject.id, srcProject.rootDir, 'assets/audio/vb.wav', makeToneWav(600, 0.7), {
+      kind: 'audio', name: 'vb.wav', durationSec: 0.7, role: 'voiceover',
+    });
+    const voiceC = await seedAsset(srcProject.id, srcProject.rootDir, 'assets/audio/vc.wav', makeToneWav(800, 0.7), {
+      kind: 'audio', name: 'vc.wav', durationSec: 0.7, role: 'voiceover',
+    });
+
+    const audioSpecs = {
+      a: { id: 'aud-a', label: 'Voice A', asset: voiceA },
+      b: { id: 'aud-b', label: 'Voice B', asset: voiceB },
+      c: { id: 'aud-c', label: 'Voice C', asset: voiceC },
+    };
+
+    const audioNodes: CanvasNode[] = audioOrder.map((key, idx) => ({
+      id: audioSpecs[key].id,
+      type: 'audio',
+      position: { x: 100 + idx * 120, y: 200 },
+      data: {
+        label: audioSpecs[key].label,
+        nodeType: 'audio',
+        status: 'completed',
+        audioTrackKind: 'voiceover',
+        outputAssets: [audioSpecs[key].asset],
+      },
+    }));
+
+    const nodes: CanvasNode[] = [
+      {
+        id: 'script-1',
+        type: 'script',
+        position: { x: 0, y: 0 },
+        data: {
+          label: 'Three-shot Script',
+          nodeType: 'script',
+          status: 'completed',
+          scriptShots: [
+            { id: 'sa', index: 1, title: 'Shot A', scene: 'A', visualPrompt: 'A', durationSec: 1, dialogue: 'Caption A', videoNodeId: 'vid-a', audioNodeId: 'aud-a' },
+            { id: 'sb', index: 2, title: 'Shot B', scene: 'B', visualPrompt: 'B', durationSec: 1, dialogue: 'Caption B', videoNodeId: 'vid-b', audioNodeId: 'aud-b' },
+            { id: 'sc', index: 3, title: 'Shot C', scene: 'C', visualPrompt: 'C', durationSec: 1, dialogue: 'Caption C', videoNodeId: 'vid-c', audioNodeId: 'aud-c' },
+          ],
+        },
+      },
+      { id: 'vid-a', type: 'video', position: { x: 100, y: 0 }, data: { label: 'Clip A', nodeType: 'video', status: 'completed', outputAssets: [vidA] } },
+      { id: 'vid-b', type: 'video', position: { x: 220, y: 0 }, data: { label: 'Clip B', nodeType: 'video', status: 'completed', outputAssets: [vidB] } },
+      { id: 'vid-c', type: 'video', position: { x: 340, y: 0 }, data: { label: 'Clip C', nodeType: 'video', status: 'completed', outputAssets: [vidC] } },
+      ...audioNodes,
+      { id: 'editor', type: 'editor', position: { x: 600, y: 0 }, data: { label: 'Editor', nodeType: 'editor', status: 'idle', width: 160, height: 90, aspectRatio: '16:9' } },
+    ];
+    const edges: CanvasDocument['edges'] = [
+      { id: 'e-s-ed', source: 'script-1', target: 'editor' },
+      { id: 'e-va-ed', source: 'vid-a', target: 'editor' },
+      { id: 'e-vb-ed', source: 'vid-b', target: 'editor' },
+      { id: 'e-vc-ed', source: 'vid-c', target: 'editor' },
+      ...audioOrder.map(key => ({ id: `e-${key}-ed`, source: audioSpecs[key].id, target: 'editor' })),
+    ];
+
+    await server.store.updateCanvas(srcProject.id, srcCanvas.id, { nodes, edges });
+    const { buffer: zipBuffer } = await exportProjectZip(server.store, srcProject.id);
+    const { project: dstProject } = await server.store.createProject({ name: `Imported ${audioOrder.join('')}` });
+    const imported = await importCanvasFromZip(server.store, dstProject.id, zipBuffer);
+    const importedEditor = imported.nodes.find(n => n.type === 'editor');
+    assert.ok(importedEditor, 'imported canvas must have editor node');
+
+    const { srt, pcm } = await inspectRenderedMp4(await stitchCanvas(dstProject.id, imported, { nodeId: importedEditor.id }));
+    assert.match(srt, /00:00:00,000 --> .*\r?\nCaption A[\s\S]*00:00:01,000 --> .*\r?\nCaption B[\s\S]*00:00:02,000 --> .*\r?\nCaption C/);
+
+    // Check both near the start and near the end of each 0.7s recording to rule out truncation.
+    assert.equal(toneAudible(pcm, 0.1, 400), true, 'clip A start must play 400Hz');
+    assert.equal(toneAudible(pcm, 0.55, 400), true, 'clip A tail must not be truncated');
+    assert.equal(toneAudible(pcm, 1.1, 600), true, 'clip B start must play 600Hz');
+    assert.equal(toneAudible(pcm, 1.55, 600), true, 'clip B tail must not be truncated');
+    assert.equal(toneAudible(pcm, 2.1, 800), true, 'clip C start must play 800Hz');
+    assert.equal(toneAudible(pcm, 2.55, 800), true, 'clip C tail must not be truncated');
+  });
+}
