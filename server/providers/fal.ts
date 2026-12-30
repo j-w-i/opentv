@@ -158,27 +158,16 @@ async function cancelFalRequest(task: FalSubmission, status: URL, apiKey: string
   }
 }
 
-function extractFalRequestId(submitted: FalSubmission, statusUrl: URL): string {
-  if (typeof submitted.request_id === 'string' && submitted.request_id.trim()) {
-    return submitted.request_id.trim();
-  }
-  return statusUrl.pathname.match(/\/requests\/([^/]+)\/status$/)?.[1] ?? '';
-}
+const falReqId = (s: FalSubmission, u: URL) =>
+  typeof s.request_id === 'string' && s.request_id.trim() ? s.request_id.trim() : u.pathname.match(/\/requests\/([^/]+)\/status$/)?.[1] ?? '';
 
-function trustedFalUrl(raw: string | undefined, expectedOrigin: string): URL | null {
-  if (!raw) return null;
-  const parsed = URL.parse(raw);
-  if (!parsed || parsed.origin !== expectedOrigin || parsed.username || parsed.password) return null;
-  return parsed;
-}
+const trustedFalUrl = (raw: string | undefined, origin: string) => {
+  const u = raw ? URL.parse(raw) : null;
+  return u && u.origin === origin && !u.username && !u.password ? u : null;
+};
 
-function falGet(url: URL, apiKey: string, signal: AbortSignal | undefined, redirect?: RequestRedirect) {
-  return fetch(url.href, {
-    headers: falHeaders(apiKey),
-    ...(redirect ? { redirect } : {}),
-    signal: requestSignal(signal, 30_000),
-  });
-}
+const falGet = (u: URL, key: string, signal: AbortSignal | undefined, redirect?: RequestRedirect) =>
+  fetch(u.href, { headers: falHeaders(key), ...(redirect ? { redirect } : {}), signal: requestSignal(signal, 30_000) });
 
 export async function generateFalMedia(opts: {
   apiKey: string;
@@ -242,7 +231,7 @@ export async function generateFalMedia(opts: {
   if (!statusUrl || !responseUrl) {
     throw new Error('fal returned untrusted queue URL');
   }
-  const requestId = extractFalRequestId(submitted, statusUrl);
+  const requestId = falReqId(submitted, statusUrl);
   if (opts.onAccepted) {
     if (!requestId) throw new Error('fal did not return a request ID');
     await opts.onAccepted({ requestId, statusUrl: statusUrl.href, responseUrl: responseUrl.href });
@@ -291,130 +280,65 @@ export async function generateFalMedia(opts: {
   return { urls, requestId: requestId || 'fal' };
 }
 
-export async function generateFalVideoWithReceipts(opts: {
-  providerId: string;
-  apiKey: string;
-  model: string;
-  prompt: string;
-  image?: string | Buffer;
-  extraParams?: Record<string, unknown>;
-  baseUrl?: string;
-  signal?: AbortSignal;
-  beforeDispatch?: () => Promise<void>;
-  onReceipt?: (receipt: VideoReceipt) => Promise<void>;
-  onDispatchRejected?: () => void;
+export async function generateFalVideoWithReceipts(o: {
+  providerId: string; apiKey: string; model: string; prompt: string; image?: string | Buffer;
+  extraParams?: Record<string, unknown>; baseUrl?: string; signal?: AbortSignal;
+  beforeDispatch?: () => Promise<void>; onReceipt?: (r: VideoReceipt) => Promise<void>; onDispatchRejected?: () => void;
 }): Promise<{ urls: string[]; requestId: string }> {
-  await opts.beforeDispatch?.();
-  const queueBase = (opts.baseUrl || DEFAULT_FAL_QUEUE_URL).trim().replace(/\/+$/, '');
-  const accountHash = videoChannelHash(opts.providerId, 'fal-video', queueBase, opts.apiKey);
-  const compatible = { providerId: opts.providerId, protocol: 'fal-video' as const };
-  let accepted: { requestId: string; statusUrl: string; responseUrl: string } | undefined;
-  const emitReceipt = (patch: Partial<VideoReceipt> & Pick<VideoReceipt, 'taskId' | 'status'>) =>
-    opts.onReceipt?.({ modelId: opts.model, estimatedCostUsd: 0, compatible, accountHash, ...patch });
+  await o.beforeDispatch?.();
+  const base = (o.baseUrl || DEFAULT_FAL_QUEUE_URL).trim().replace(/\/+$/, '');
+  const accountHash = videoChannelHash(o.providerId, 'fal-video', base, o.apiKey);
+  const compatible = { providerId: o.providerId, protocol: 'fal-video' as const };
+  let acc: { requestId: string; statusUrl: string; responseUrl: string } | undefined;
+  const emit = (p: Partial<VideoReceipt> & Pick<VideoReceipt, 'taskId' | 'status'>) =>
+    o.onReceipt?.({ modelId: o.model, estimatedCostUsd: 0, compatible, accountHash, ...p });
+  const emitAcc = (status: VideoReceipt['status']) => acc && emit({
+    taskId: acc.requestId, status, waitTimedOut: undefined, falUrls: { statusUrl: acc.statusUrl, responseUrl: acc.responseUrl },
+  });
   return generateFalMedia({
-    apiKey: opts.apiKey,
-    model: opts.model,
-    modality: 'video',
-    prompt: opts.prompt,
-    image: opts.image,
-    extraParams: opts.extraParams,
-    baseUrl: opts.baseUrl,
-    signal: opts.signal,
-    beforeSubmit: async () => {
-      await emitReceipt({ taskId: '', status: 'pending', waitTimedOut: 'needs_reconciliation' });
-    },
-    onSubmissionRejected: async () => {
-      await emitReceipt({ taskId: '', status: 'failed', waitTimedOut: undefined });
-      opts.onDispatchRejected?.();
-    },
-    onAccepted: async (receipt) => {
-      accepted = receipt;
-      await emitReceipt({
-        taskId: receipt.requestId,
-        status: 'pending',
-        waitTimedOut: undefined,
-        falUrls: { statusUrl: receipt.statusUrl, responseUrl: receipt.responseUrl },
-      });
-    },
-    onCompleted: async () => {
-      if (accepted) {
-        await emitReceipt({
-          taskId: accepted.requestId,
-          status: 'succeeded',
-          waitTimedOut: undefined,
-          falUrls: { statusUrl: accepted.statusUrl, responseUrl: accepted.responseUrl },
-        });
-      }
-    },
-    onFailed: async () => {
-      if (accepted) {
-        await emitReceipt({
-          taskId: accepted.requestId,
-          status: 'failed',
-          waitTimedOut: undefined,
-          falUrls: { statusUrl: accepted.statusUrl, responseUrl: accepted.responseUrl },
-        });
-      }
-    },
+    apiKey: o.apiKey, model: o.model, modality: 'video', prompt: o.prompt, image: o.image,
+    extraParams: o.extraParams, baseUrl: o.baseUrl, signal: o.signal,
+    beforeSubmit: async () => { await emit({ taskId: '', status: 'pending', waitTimedOut: 'needs_reconciliation' }); },
+    onSubmissionRejected: async () => { await emit({ taskId: '', status: 'failed', waitTimedOut: undefined }); o.onDispatchRejected?.(); },
+    onAccepted: async (r) => { acc = r; await emitAcc('pending'); },
+    onCompleted: async () => { await emitAcc('succeeded'); },
+    onFailed: async () => { await emitAcc('failed'); },
   });
 }
 
-// Single status/result check for a persisted Fal video order. Never submits a new job
-// and never cancels a remote task if the local lookup is aborted.
 export async function recoverFalVideo(
-  order: VideoOrder,
-  provider: ProviderConfig | undefined,
-  update: VideoOrderUpdate,
-  signal?: AbortSignal,
-  download: (url: string, options?: { signal?: AbortSignal }) => Promise<{ buffer: Buffer }> = downloadMediaOutput,
+  o: VideoOrder, p: ProviderConfig | undefined, update: VideoOrderUpdate, signal?: AbortSignal,
+  dl: (url: string, opts?: { signal?: AbortSignal }) => Promise<{ buffer: Buffer }> = downloadMediaOutput,
 ): Promise<Buffer | Buffer[] | undefined> {
-  if (!order.taskId) return undefined;
-  const queueBase = (provider?.baseUrl || DEFAULT_FAL_QUEUE_URL).trim().replace(/\/+$/, '');
-  const expectedOrigin = URL.parse(queueBase)?.origin;
-  if (!provider?.enabled || provider.kind !== 'fal' || provider.id !== order.compatible?.providerId ||
-      !provider.apiKey?.trim() || !expectedOrigin ||
-      videoChannelHash(provider.id, 'fal-video', queueBase, provider.apiKey) !== order.accountHash) {
+  if (!o.taskId) return undefined;
+  const base = (p?.baseUrl || DEFAULT_FAL_QUEUE_URL).trim().replace(/\/+$/, '');
+  const origin = URL.parse(base)?.origin;
+  if (!p?.enabled || p.kind !== 'fal' || p.id !== o.compatible?.providerId || !p.apiKey?.trim() || !origin ||
+      videoChannelHash(p.id, 'fal-video', base, p.apiKey) !== o.accountHash) {
     throw new VideoRecoveryAccessError(403);
   }
-  const statusUrl = trustedFalUrl(order.fal?.statusUrl, expectedOrigin);
-  const responseUrl = trustedFalUrl(order.fal?.responseUrl, expectedOrigin);
-  if (!statusUrl || !responseUrl) {
-    throw new VideoRecoveryAccessError(403);
-  }
-  if (order.status !== 'succeeded') {
+  const sUrl = trustedFalUrl(o.fal?.statusUrl, origin), rUrl = trustedFalUrl(o.fal?.responseUrl, origin);
+  if (!sUrl || !rUrl) throw new VideoRecoveryAccessError(403);
+  if (o.status !== 'succeeded') {
     signal?.throwIfAborted();
-    const statusRes = await falGet(statusUrl, provider.apiKey, signal, 'error');
-    if (!statusRes.ok) {
-      await statusRes.body?.cancel().catch(() => {});
-      if (statusRes.status >= 500 || statusRes.status === 429) return undefined;
-      throw new Error(`fal status poll HTTP ${statusRes.status}`);
+    const sr = await falGet(sUrl, p.apiKey, signal, 'error');
+    if (!sr.ok) {
+      await sr.body?.cancel().catch(() => {});
+      if (sr.status >= 500 || sr.status === 429) return undefined;
+      throw new Error(`fal status poll HTTP ${sr.status}`);
     }
-    const statusJson = (await statusRes.json()) as { status?: string; error?: unknown };
-    if (statusJson.status === 'IN_QUEUE' || statusJson.status === 'IN_PROGRESS') return undefined;
-    if (statusJson.status === 'COMPLETED') {
-      if (statusJson.error) {
-        await update('failed', undefined, undefined, `fal generation failed: ${JSON.stringify(statusJson.error)}`);
-        return undefined;
-      }
-      await update('succeeded');
-    } else {
-      throw new Error(`fal returned unexpected status: ${statusJson.status}`);
-    }
+    const sj = (await sr.json()) as { status?: string; error?: unknown };
+    if (sj.status === 'IN_QUEUE' || sj.status === 'IN_PROGRESS') return undefined;
+    if (sj.status !== 'COMPLETED') throw new Error(`fal returned unexpected status: ${sj.status}`);
+    if (sj.error) { await update('failed', undefined, undefined, `fal generation failed: ${JSON.stringify(sj.error)}`); return undefined; }
+    await update('succeeded');
   }
   signal?.throwIfAborted();
-  const res = await falGet(responseUrl, provider.apiKey, signal, 'error');
-  if (!res.ok) {
-    await res.body?.cancel().catch(() => {});
-    throw new Error(`fal result fetch HTTP ${res.status}`);
-  }
-  const resultJson = await res.json();
-  const urls = extractFalOutputs(resultJson, 'video');
+  const res = await falGet(rUrl, p.apiKey, signal, 'error');
+  if (!res.ok) { await res.body?.cancel().catch(() => {}); throw new Error(`fal result fetch HTTP ${res.status}`); }
+  const urls = extractFalOutputs(await res.json(), 'video');
   if (!urls.length) throw new Error('fal completed without media output');
-  const buffers: Buffer[] = [];
-  for (const url of urls) {
-    signal?.throwIfAborted();
-    const downloaded = await download(url, { signal });
-    buffers.push(downloaded.buffer);
-  }
-  return buffers.length === 1 ? buffers[0] : buffers;
+  const bufs: Buffer[] = [];
+  for (const u of urls) { signal?.throwIfAborted(); bufs.push((await dl(u, { signal })).buffer); }
+  return bufs.length === 1 ? bufs[0] : bufs;
 }
