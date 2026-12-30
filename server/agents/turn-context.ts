@@ -1,4 +1,5 @@
 import { assessPortraitInput } from '../../shared/portrait-policy.ts';
+import { resolveEntityById } from '../../shared/entity-references.ts';
 import type { AgentExplicitSettings, AgentMessage, CanvasDocument, ProjectMetadata } from '../../shared/types.ts';
 
 export const TURN_GUIDANCE = [
@@ -76,6 +77,17 @@ export function buildTurnContext(input: {
   const selected = new Set(input.selectedNodeIds);
   const lock = canvas.consistencyLock;
   const characterIds = lock?.characterIds?.slice(0, 12) ?? [];
+  const lockCharacter = (id: string) => {
+    const resolution = resolveEntityById(project.entities, id);
+    if (resolution.status === 'resolved') return { id, name: resolution.match.entity.name };
+    if (resolution.status === 'ambiguous') {
+      return {
+        id, ambiguous: true,
+        candidates: [...new Set(resolution.matches.map(({ entity }) => entity.name?.trim() || entity.id))],
+      };
+    }
+    return { id, name: undefined };
+  };
   const rows = [
     '<opentv_turn>',
     element('environment', JSON.stringify({
@@ -86,7 +98,7 @@ export function buildTurnContext(input: {
       name: project.name, kind: project.kind, aspectRatio: project.aspectRatio,
       consistencyLock: lock && {
         locked: lock.locked, styleId: lock.styleId, paletteId: lock.paletteId, stylePrompt: lock.stylePrompt?.slice(0, 400),
-        characters: characterIds.map(id => ({ id, name: project.entities?.find(e => e.id === id)?.name })),
+        characters: characterIds.map(lockCharacter),
       },
     })),
   ];

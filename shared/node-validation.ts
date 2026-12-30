@@ -8,6 +8,8 @@ import videoErrorCopy from './video-error-copy.json' with { type: 'json' };
 import { compatibleVideoModel, isCompatibleVideoEdit, matchMedia, missingCompatibleVideo } from './media-model.ts';
 import { explicitFrameIssue, resolveFirstLastFrameEntries } from './video-frames.ts';
 export { explicitFrameIssue, resolveFirstLastFrameEntries } from './video-frames.ts';
+import { consistencyCharacterAmbiguityIssue, entitiesForId, hasConsistencyPrompt } from './entity-references.ts';
+import characterAmbiguityCopy from './character-ambiguity-copy.json' with { type: 'json' };
 import { canvasFrameIssue, plannedInputPaths } from './video-frames.ts';
 import { BRAND } from './brand.ts';
 import { canvasPortMode, getNodeOutputPorts } from './canvas-ports.ts';
@@ -82,7 +84,8 @@ export type NodeValidationReasonCode =
   | 'media_input_cross_project'
   | 'media_input_missing'
   | 'media_input_empty'
-  | 'media_input_corrupt';
+  | 'media_input_corrupt'
+  | 'consistency_character_ambiguous';
 
 export interface NodeValidationIssue {
   code: NodeValidationReasonCode;
@@ -252,6 +255,10 @@ const VALIDATION_MESSAGES: Record<
   media_input_corrupt: {
     zh: '上游输入素材已损坏或无法解码，请替换为有效素材后重试。',
     en: 'An upstream input media file is corrupted or unreadable. Replace it with a valid file before running.',
+  },
+  consistency_character_ambiguous: {
+    zh: characterAmbiguityCopy.zh.base,
+    en: characterAmbiguityCopy.en.base,
   },
 };
 
@@ -904,30 +911,6 @@ function hasAnyVisualPreset(node: CanvasNode): boolean {
   return hasAnySelectedPreset(node.data.presets);
 }
 
-function hasConsistencyPrompt(
-  canvas: CanvasDocument | undefined,
-  node: CanvasNode,
-  entities?: readonly StoryEntity[],
-): boolean {
-  const lock = canvas?.consistencyLock;
-  if (!lock?.locked || (node.type !== 'image' && node.type !== 'video')) {
-    return false;
-  }
-  if (lock.stylePrompt?.trim() || lock.styleId || lock.paletteId) {
-    return true;
-  }
-  const characterIds = lock.characterIds ?? [];
-  if (characterIds.length === 0) return false;
-  if (!entities) return true;
-  const entityById = new Map(entities.map((entity) => [entity.id, entity]));
-  return characterIds.some((charId) => {
-    const entity = entityById.get(charId);
-    if (entity) return Boolean(entity.visualPrompt?.trim());
-    // Non-entity IDs may reference a MaterialPreset character snippet.
-    return true;
-  });
-}
-
 export function audioGenerationPrompt(node: CanvasNode, canvas?: CanvasDocument, combinedPrompt?: string): string {
   const dialogue = explicitAudioDialogue(node.data);
   if (dialogue) return dialogue.trim();
@@ -1114,25 +1097,24 @@ export function collectConsumedNodeMediaRefs(
   const consistencyImageEntries: Array<{ key: string; sourceProjectId?: string; label: string }> = [];
   const lock = canvas?.consistencyLock;
   if (lock?.locked && (effectiveNode.type === 'image' || effectiveNode.type === 'video')) {
-    const entitiesById = new Map((options.entities ?? []).map((e) => [e.id, e]));
     const nodesById = new Map((canvas?.nodes ?? []).map((n) => [n.id, n]));
     for (const charId of lock.characterIds ?? []) {
-      const entity = entitiesById.get(charId);
-      if (!entity) continue;
-      if (entity.refAssetPath && isLocalRelativeMediaPath(entity.refAssetPath)) {
-        consistencyImageEntries.push({
-          key: entity.refAssetPath.trim(),
-          label: entity.name?.trim() || mediaBaseName(entity.refAssetPath),
-        });
-      }
-      if (entity.refNodeId && !planned?.has(entity.refNodeId)) {
-        const refNode = nodesById.get(entity.refNodeId);
-        for (const out of refNode?.data?.outputAssets ?? []) {
-          if (out.kind === 'image' && assetEntryKey(out)) {
-            consistencyImageEntries.push({
-              key: assetEntryKey(out),
-              sourceProjectId: out.sourceProjectId, label: refLabel(out),
-            });
+      for (const { entity } of entitiesForId(options.entities, charId, canvas?.id, effectiveNode.id)) {
+        if (entity.refAssetPath && isLocalRelativeMediaPath(entity.refAssetPath)) {
+          consistencyImageEntries.push({
+            key: entity.refAssetPath.trim(),
+            label: entity.name?.trim() || mediaBaseName(entity.refAssetPath),
+          });
+        }
+        if (entity.refNodeId && !planned?.has(entity.refNodeId)) {
+          const refNode = nodesById.get(entity.refNodeId);
+          for (const out of refNode?.data?.outputAssets ?? []) {
+            if (out.kind === 'image' && assetEntryKey(out)) {
+              consistencyImageEntries.push({
+                key: assetEntryKey(out),
+                sourceProjectId: out.sourceProjectId, label: refLabel(out),
+              });
+            }
           }
         }
       }
@@ -1360,6 +1342,10 @@ export function validateCanvasNodeInputs(
   const effectiveNode = applyNodeOverrides(node, options.overrides);
   const conflict = lipsyncInputConflict(canvas, effectiveNode, options.locale, options.plannedUpstreamNodeIds);
   if (conflict) return conflict;
+  const ambiguousCharacter = consistencyCharacterAmbiguityIssue(
+    canvas, effectiveNode, options.entities, options.locale ?? 'zh-CN',
+  );
+  if (ambiguousCharacter) return ambiguousCharacter;
 
   const incomingEntries = getOrderedIncomingEntries(canvas, effectiveNode.id);
   const planned = options.plannedUpstreamNodeIds;

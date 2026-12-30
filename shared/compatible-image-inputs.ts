@@ -1,4 +1,5 @@
 import { plannedImagePaths } from './canvas-inputs.ts';
+import { entitiesForId } from './entity-references.ts';
 import { canonicalizeVideoMode } from './model-capabilities.ts';
 import { connectedImageAssets, normalizeImageMode } from './node-validation.ts';
 import type { AssetRef, CanvasDocument, CanvasNode, StoryEntity } from './types.ts';
@@ -6,7 +7,7 @@ import type { AssetRef, CanvasDocument, CanvasNode, StoryEntity } from './types.
 // With no graph, an empty node may still have upstream inputs. In a new
 // graph, infer planned outputs from connected, unrendered images.
 export function compatibleImageCount(
-  node: Pick<CanvasNode, 'id' | 'type' | 'data'>, canvas?: Pick<CanvasDocument, 'nodes' | 'edges' | 'consistencyLock'>,
+  node: Pick<CanvasNode, 'id' | 'type' | 'data'>, canvas?: Pick<CanvasDocument, 'nodes' | 'edges' | 'consistencyLock'> & { id?: string },
   planned?: ReadonlySet<string>, entities?: readonly StoryEntity[],
 ) {
   if (node.type !== 'image' && !(node.type === 'video' && canonicalizeVideoMode(node.data.mode) === 'reference-to-video')) return;
@@ -34,16 +35,17 @@ export function compatibleImageCount(
   // Optional consistency references never stand in for a missing edit source.
   if (lock?.locked && entities && (node.type === 'video' || (mode !== 'upscale' && (sources.size || mode === 'text-to-image')))) {
     for (const id of lock.characterIds ?? []) {
-      const entity = entities.find(item => item.id === id);
-      // Metadata cannot distinguish padding from a real suffix. Dispatch checks the resolved input count.
-      const raw = entity?.refAssetPath;
-      if (typeof raw === 'string' && raw.trim() && !sources.has(JSON.stringify([undefined, raw]))) {
-        sources.add(JSON.stringify([undefined, raw.trim()]));
+      for (const { entity } of entitiesForId(entities, id, canvas.id, node.id)) {
+        // Metadata cannot distinguish padding from a real suffix. Dispatch checks the resolved input count.
+        const raw = entity.refAssetPath;
+        if (typeof raw === 'string' && raw.trim() && !sources.has(JSON.stringify([undefined, raw]))) {
+          sources.add(JSON.stringify([undefined, raw.trim()]));
+        }
+        if (!entity.refNodeId) continue;
+        const refNode = canvas.nodes.find(item => item.id === entity.refNodeId);
+        if (refNode?.type === 'image') addSource(refNode, refNode.data.outputAssets ?? []);
+        else refNode?.data.outputAssets?.forEach(add);
       }
-      if (!entity?.refNodeId) continue;
-      const refNode = canvas.nodes.find(item => item.id === entity.refNodeId);
-      if (refNode?.type === 'image') addSource(refNode, refNode.data.outputAssets ?? []);
-      else refNode?.data.outputAssets?.forEach(add);
     }
   }
   return sources.size;

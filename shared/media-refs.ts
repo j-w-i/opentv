@@ -1,4 +1,5 @@
 import { endpoints } from './api-environment.ts';
+import { entitiesForId } from './entity-references.ts';
 import { hasAnySelectedPreset } from './node-presets.ts';
 import type { AssetRef, CanvasDocument, CanvasNode, EditorTimelineClip, StoryEntity } from './types.ts';
 
@@ -147,11 +148,9 @@ export function collectCanvasMediaRefs(
   }
 
   if (canvas.consistencyLock?.locked) {
-    const entitiesById = new Map((entities ?? []).map((e) => [e.id, e]));
     for (const charId of canvas.consistencyLock.characterIds ?? []) {
-      const entity = entitiesById.get(charId);
-      if (entity?.refAssetPath) {
-        push('image', entity.refAssetPath, entity.name);
+      for (const { entity } of entitiesForId(entities, charId)) {
+        if (entity.refAssetPath) push('image', entity.refAssetPath, entity.name);
       }
     }
   }

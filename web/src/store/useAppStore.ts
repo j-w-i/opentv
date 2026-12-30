@@ -899,10 +899,7 @@ export interface AppState extends ConfirmationState {
     permissionMode?: AgentPermissionMode;
     mentions?: MentionItem[];
   }) => Promise<ProjectMetadata>;
-  updateProject: (
-    projectId: string,
-    patch: Partial<Pick<ProjectMetadata, 'name' | 'description' | 'aspectRatio' | 'activeCanvasId' | 'tags'>>,
-  ) => Promise<void>;
+  updateProject: (...args: Parameters<typeof api.updateProject>) => Promise<boolean>;
   deleteProject: (projectId: string) => Promise<boolean>;
   linkLocalFolder: (rootDir: string, name?: string) => Promise<ProjectMetadata>;
   importProjectZip: (file: File) => Promise<ProjectMetadata>;
@@ -2165,9 +2162,11 @@ function createAppStore(
         projects: state.projects.map((p) => (p.id === projectId ? updated : p)),
         syncState: 'synced',
       }));
+      return true;
     } catch (err) {
       set({ syncState: 'error' });
       get().pushToast(err instanceof Error ? err.message : 'Failed to update project', 'error');
+      return false;
     }
   },
 

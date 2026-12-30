@@ -1,4 +1,5 @@
 import { rm } from '../projects/project-files.ts';
+import { hasRemoteSubmission, UserJobCancellation } from '../job-cancellation.ts';
 import { expiredVideoSubmission } from '../../shared/video-order-inputs.ts';
 import { refreshVideoRetry, restoreOrderFailure } from './restore-order-failure.ts';
 import { CanvasTransitionLedger, computeProtectedNodeIds, type CanvasTransitionKind } from './canvas-transitions.ts';
@@ -14,7 +15,7 @@ import { imageOrigin, plannedInputPaths, resolveEditInputs, type ImageEditInputs
 import { toAssetRef } from '../projects/asset-paths.ts';
 import { GenerationTrace, generationStep } from '../generation-tracking.ts';
 import { markAssetAccessFailure } from '../media/asset-access.ts';
-import { isJobDispatched, isLocalOnlyDispatch, recordCancelledDispatched, summarizeWorkflowCancellation } from './cancellation.ts';
+import { isJobDispatched, isLocalOnlyDispatch, prepareJobCancellation } from './cancellation.ts';
 import { omittedEditorVoiceovers, orderIndexedVoiceovers, resolveEditorShots, type EditorShot } from './editor-shots.ts';
 import { localizeTemplateInputs } from './template-inputs.ts';
 import { isOpenDesignVideoTake } from '../../shared/video-take.ts';
@@ -45,6 +46,7 @@ import { canonicalizeVideoMode } from '../../shared/model-capabilities.ts';
 import { getAllSelectedPresetIds, hasDelimitedPresetSnippet } from '../../shared/node-presets.ts';
 import { computeEstimatedCostUsd } from '../../shared/model-presets.ts';
 import { applyImageScenarioToPrompt } from '../../shared/image-scenarios.ts';
+import { consistencyCharacterAmbiguityIssue, entitiesForId } from '../../shared/entity-references.ts';
 import {
   applyNodeOverrides,
   audioGenerationPrompt,
@@ -271,7 +273,7 @@ function parseShotsFromLlm(raw: string, shot: string): {
 
 export { NodeValidationError };
 export class CancelledNodeRun extends Error {}
-const cancellationMessage = (job?: WorkflowJob) => isJobDispatched(job) ? '仅停止本地等待，仍可能扣费 / Stopped locally. Charges may still apply.' : '已取消';
+const cancellationMessage = (job?: WorkflowJob, submitted = false) => submitted || isJobDispatched(job) ? '仅停止本地等待，仍可能扣费 / Stopped locally. Charges may still apply.' : '已取消';
 
 export interface JobRetention { ttlMs?: number; maxFinished?: number }
 
@@ -396,37 +398,17 @@ export class WorkflowExecutor {
     if (!job || job.cancellable === false || (job.status !== 'queued' && job.status !== 'running')) {
       return false;
     }
-    const workflowChildren = job.kind === 'workflow' ? [...this.jobs.values()].filter(child => child.workflowJobId === jobId) : [];
-    const summary = summarizeWorkflowCancellation(workflowChildren, this.cancelledDispatchedChildren.get(jobId));
-    const { activeChildren } = summary;
-    const video = job.kind === 'workflow' ? summary.video : job;
-    recordCancelledDispatched(this.cancelledDispatchedChildren, job);
+    const { activeChildren, updated } = prepareJobCancellation(
+      job, this.jobs.values(), this.abortControllers, this.cancelledDispatchedChildren, ++this.jobSeq, cancellationMessage,
+    );
     this.cancelledJobs.add(jobId);
-    const controller = this.abortControllers.get(jobId);
-    if (controller && !controller.signal.aborted) {
-      controller.abort(new Error('Job cancelled by user'));
-    }
+    this.abortControllers.get(jobId)?.abort(new UserJobCancellation('Job cancelled by user'));
     if (job.kind === 'workflow') {
       for (const child of activeChildren) {
         this.cancelledJobs.add(child.id);
-        const childCtrl = this.abortControllers.get(child.id);
-        if (childCtrl && !childCtrl.signal.aborted) {
-          childCtrl.abort(new Error('Workflow cancelled by user'));
-        }
+        this.abortControllers.get(child.id)?.abort(new UserJobCancellation('Workflow cancelled by user'));
       }
     }
-    const updated: WorkflowJob = {
-      ...job,
-      seq: ++this.jobSeq,
-      status: 'cancelled',
-      finishedAt: new Date().toISOString(),
-      queueAhead: undefined,
-      queueReason: undefined,
-      videoTask: video?.videoTask,
-      videoDispatch: video?.videoDispatch && { ...video.videoDispatch, status: 'stopped' },
-      ...(job.kind === 'workflow' ? { dispatched: summary.stoppedDispatched > 0 || undefined, cancelledSummary: { cancelledQueued: summary.cancelledQueued, stoppedDispatched: summary.stoppedDispatched } } : {}),
-      message: job.kind === 'workflow' ? cancellationMessage(summary.stoppedDispatched > 0 ? { ...job, dispatched: true } : undefined) : cancellationMessage(job),
-    };
     this.jobs.set(jobId, updated);
     emitEvent({
       type: 'job:progress',
@@ -992,13 +974,12 @@ export class WorkflowExecutor {
       promptSnippets.push(materialById.get(lock.paletteId)!.promptSnippet);
     }
 
-    const entitiesById = new Map((project.entities ?? []).map(e => [e.id, e]));
     const canvasNodesById = new Map(canvas.nodes.map((n) => [n.id, n]));
 
     const framesOnly = node.type === 'video' && resolveCanvasVideoMode(canvas, node, true) === 'first-last-frame';
     for (const charId of lock.characterIds ?? []) {
-      const entity = entitiesById.get(charId);
-      if (entity) {
+      const matches = entitiesForId(project.entities, charId, canvas.id, node.id);
+      for (const { entity } of matches) {
         if (entity.visualPrompt?.trim()) promptSnippets.push(`${entity.name}: ${entity.visualPrompt.trim()}`);
         if (framesOnly) continue;
         const ref = entity.refAssetPath;
@@ -1016,12 +997,10 @@ export class WorkflowExecutor {
             if (out.kind === 'image') await pushAssetPath(out.relativePath, out.name, out.sourceProjectId);
           }
         }
-        continue;
       }
-
-      const mat = materialById.get(charId);
-      if (mat?.promptSnippet) {
-        promptSnippets.push(mat.promptSnippet);
+      if (matches.length === 0) {
+        const mat = materialById.get(charId);
+        if (mat?.promptSnippet) promptSnippets.push(mat.promptSnippet);
       }
     }
 
@@ -1607,6 +1586,8 @@ export class WorkflowExecutor {
   ) {
     const conflict = lipsyncInputConflict(canvas, effectiveNode, 'zh-CN', plannedUpstreamNodeIds);
     if (conflict) throw new NodeValidationError(conflict.message, conflict.code);
+    const ambiguousCharacter = consistencyCharacterAmbiguityIssue(canvas, effectiveNode, project.entities, 'zh-CN');
+    if (ambiguousCharacter) throw new NodeValidationError(ambiguousCharacter.message, ambiguousCharacter.code);
     const implicit = effectiveNode.type === 'video' && !effectiveNode.data.mode?.trim()
       ? await this.providers.implicitVideoModel?.(effectiveNode, canvas, plannedUpstreamNodeIds) : undefined;
     const upstream = await this.collectUpstreamInputs(project, canvas, effectiveNode, plannedUpstreamNodeIds,
@@ -2023,7 +2004,7 @@ export class WorkflowExecutor {
       // for adaptation reviews only, as BYOK can run without a workspace.
       await checkCurrent();
       dispatched = true;
-      const isLocalOnly = isLocalOnlyDispatch(usedModel, usedProviderId, Boolean(submission));
+      const isLocalOnly = isLocalOnlyDispatch(usedModel, usedProviderId, Boolean(submission), trace.resolvedProviderKind);
       if (!isLocalOnly) job = this.upsertJob({ ...job, dispatched: true, ...(submission ? { videoDispatch: { status: 'submitting', ...submission } } : {}) });
     };
     const checkCancellation = () => {
@@ -3040,7 +3021,7 @@ export class WorkflowExecutor {
         job = this.upsertJob({ ...job, videoDispatch: isCancelled ? { ...job.videoDispatch, status: 'stopped' } : undefined });
       }
       const msg = isCancelled
-        ? cancellationMessage(job)
+        ? cancellationMessage(job, hasRemoteSubmission(controller.signal))
         : error instanceof Error
           ? error.message
           : String(error);
@@ -3101,6 +3082,7 @@ export class WorkflowExecutor {
       }
       this.upsertJob({
         ...job,
+        ...(isCancelled && hasRemoteSubmission(controller.signal) ? { dispatched: true } : {}),
         status: isCancelled ? 'cancelled' : error instanceof VideoPendingError ? 'waiting' : 'error',
         progress: 100,
         queueAhead: undefined, queueReason: undefined,

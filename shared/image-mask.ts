@@ -1,3 +1,4 @@
+import { entitiesForId } from './entity-references.ts';
 import { compatibleImageSpec } from './ark-image.ts';
 import { connectedImageAssets } from './node-validation.ts';
 import type { CanvasDocument, CanvasNode, ModelDescriptor, ProviderConfig, StoryEntity } from './types.ts';
@@ -39,6 +40,7 @@ export function hasPlannedMaskInput(canvas: CanvasDocument, nodes: readonly Canv
   }
   // Locked character sheets need not have a canvas edge or an earlier execution batch.
   const lock = canvas.consistencyLock;
-  return Boolean(lock?.locked && entities?.some(entity => entity.refNodeId &&
-    lock.characterIds?.includes(entity.id) && scheduled.get(entity.refNodeId)?.type === 'image'));
+  return Boolean(lock?.locked && [...masked].some(nodeId => lock.characterIds?.some(id =>
+    entitiesForId(entities, id, canvas.id, nodeId).some(({ entity }) =>
+      entity.refNodeId && scheduled.get(entity.refNodeId)?.type === 'image'))));
 }

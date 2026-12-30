@@ -159,6 +159,7 @@ import {
 import { ImageSpecPopoverContent, VideoSpecPopoverContent } from './DockSpecControls';
 import { DockAudioSpecSection } from './DockAudioSpecSection';
 import { DockPortraitHint } from './DockPortraitHint';
+import { CharacterLockAmbiguity } from './CharacterLockAmbiguity';
 import { RatioGlyph } from './RatioGlyph';
 import { MediaRetryActions, useMediaRetry } from './MediaRetryActions';
 import { useDockCostLabel } from './useDockCostLabel';
@@ -3318,7 +3319,6 @@ const StandardNodeParamDock: React.FC<NodeParamDockProps> = ({
           />
         )}
         </div>
-
         {strictVideoMode === 'lipsync' && <LipsyncService node={node} currentModel={currentModel} providers={providers} models={models} disabled={isRunning}
             onSelect={m => selectModel(m, lipsyncServicePatch(node, m))} />}
         {referencePatch ? (
@@ -3328,7 +3328,7 @@ const StandardNodeParamDock: React.FC<NodeParamDockProps> = ({
           <div role="alert" className="otv-dock-status-banner" data-testid="dock-lipsync-conflict">
             {conflict.message}
           </div>
-        )}
+        )}<CharacterLockAmbiguity canvas={canvas} node={node} entities={activeProjectEntities} />
         {mediaIssue && (
           <div role="alert" className="otv-dock-status-banner" data-testid="dock-invalid-media-banner">
             <div className="otv-muted">{mediaIssue.message}</div>

@@ -104,7 +104,7 @@ export interface ProjectMetadata {
   coverAssetPath?: string;
   totalCostUsd: number;
   archivedTakeUsage?: TakeUsage[];
-  entities?: StoryEntity[];
+  entities?: import('./entity-references.ts').StoryEntity[];
   tags?: string[];
   adaptationMeta?: ProjectAdaptationMeta;
   sourceTemplateId?: string;
@@ -112,16 +112,7 @@ export interface ProjectMetadata {
   updatedAt: string;
 }
 
-export interface StoryEntity {
-  id: string;
-  name: string;
-  kind: 'character' | 'scene' | 'prop';
-  description: string;
-  visualPrompt: string;
-  voiceId?: string;
-  refAssetPath?: string;
-  refNodeId?: string;
-}
+export type { StoryEntity } from './entity-references.ts';
 
 export interface ConsistencyLock {
   locked: boolean;

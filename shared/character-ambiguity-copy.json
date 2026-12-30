@@ -1,0 +1,18 @@
+{
+  "zh": {
+    "base": "角色一致性锁定中的 ID 对应多个角色。请为当前镜头选择角色，或移除歧义引用后再运行。",
+    "detailPrefix": "（",
+    "match": "ID「{id}」匹配：{names}",
+    "namesSeparator": "、",
+    "detailSeparator": "；",
+    "detailSuffix": "）"
+  },
+  "en": {
+    "base": "The character consistency lock matches multiple characters. Choose a character for this shot or remove the ambiguous reference before running.",
+    "detailPrefix": " (",
+    "match": "ID \"{id}\" matches: {names}",
+    "namesSeparator": ", ",
+    "detailSeparator": "; ",
+    "detailSuffix": ")"
+  }
+}

@@ -141,6 +141,7 @@ import {
   ProjectStore,
   type UserDataScope,
 } from './projects/store.ts';
+import { applyProjectUpdate, type ProjectPatchObject } from './projects/project-update.ts';
 import { nodeRunRequest, registerMediaRetry } from './workflows/node-run-request.ts';
 import { studioProject } from './projects/video-order.ts';
 import { loadGraphModels, normalizeCanvasMedia } from './projects/account-models.ts';
@@ -806,13 +807,7 @@ export async function createServer(
 
   const handleProjectUpdate = async (c: { req: { param: (k: string) => string; json: () => Promise<unknown> }; json: (d: unknown) => Response }) => {
     const projectId = c.req.param('id');
-    const patch = (await c.req.json()) as Partial<
-      Pick<
-        ProjectMetadata,
-        'name' | 'description' | 'kind' | 'aspectRatio' | 'activeCanvasId' | 'coverAssetPath' | 'entities' | 'tags'
-      >
-    >;
-    const project = await store.updateProject(projectId, patch);
+    const project = await applyProjectUpdate(store, projectId, (await c.req.json()) as ProjectPatchObject);
     emitEvent({
       type: 'project:updated',
       projectId: project.id,

@@ -42,7 +42,7 @@ export function canvasFrameIssue(canvas: CanvasDocument | undefined, node: Canva
     for (const ref of collectConsumedNodeMediaRefs(canvas, node, { entities, plannedUpstreamNodeIds })) {
       if (ref.kind === 'image') images.push(ref.relativePath);
     }
-    for (const source of lockedReferenceImages(canvas, entities)) {
+    for (const source of lockedReferenceImages(canvas, entities, node.id)) {
       if (plannedUpstreamNodeIds?.has(source.id)) images.push(...plannedImagePaths(source));
     }
   }

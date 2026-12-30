@@ -2,6 +2,7 @@ import { inLibrary, mkdir, rmdir, rm, writeFile, mkdtemp, readdir, readFile, sta
 import { checkSessionProvider, NATIVE_AGENT_ID, SessionProviderMismatchError, textProviderId } from './session-provider.ts';
 import { DirectorFunding, onCloudShortfall, prepareFirstTurn } from './director-funding.ts';
 import { isExcerptTextFile, isCodexLocalImageFile, sliceUtf8Bytes } from './attachment-excerpts.ts';
+import { entityMentionContext } from './entity-mentions.ts';
 import { BRAND } from '../../shared/brand.ts';
 import { codexBearer, registerTurn, turnEnvironment, turnHeaders } from '../local-auth.ts';
 import { buildExternalAgentEnv } from './environment.ts';
@@ -1827,20 +1828,8 @@ export class AgentRuntime {
     };
 
     const recordEntityMention = (entityRef: string, label?: string) => {
-      const entity = project?.entities?.find((e) => e.id === entityRef || e.name === entityRef || e.name === label);
-      if (entity) {
-        if (seenEntities.has(entity.id)) return;
-        seenEntities.add(entity.id);
-        const visual = entity.visualPrompt ? `，视觉描述=${entity.visualPrompt}` : '';
-        const refImg = entity.refAssetPath ? `，参考图=${entity.refAssetPath}` : '';
-        const voice = entity.voiceId ? `，音色=${entity.voiceId}` : '';
-        contextLines.push(
-          `- 提及角色/场景资产 @entity:${entity.id} [${entity.kind}] "${entity.name}": ${entity.description}${visual}${voice}${refImg}`,
-        );
-      } else if (!seenEntities.has(entityRef)) {
-        seenEntities.add(entityRef);
-        contextLines.push(`- 提及资产 @entity:${entityRef} "${label || entityRef}"`);
-      }
+      const line = entityMentionContext(project?.entities, entityRef, label, seenEntities);
+      if (line) contextLines.push(line);
     };
 
     for (const m of mentions) {
@@ -1912,7 +1901,9 @@ export class AgentRuntime {
       }
     }
     for (const match of content.matchAll(/@entity:([^\s,;]+)/gi)) {
-      recordEntityMention(match[1]);
+      const entityRef = match[1];
+      if (mentions.some((m) => m.kind === 'entity' && (m.id === entityRef || m.value === entityRef || m.value === `@entity:${entityRef}`))) continue;
+      recordEntityMention(entityRef);
     }
 
     for (const nodeId of selectedNodeIds) {
