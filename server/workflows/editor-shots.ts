@@ -242,26 +242,30 @@ export function planVoiceovers<T extends VoiceoverLine>(lines: T[], bounds: numb
 }
 
 /**
- * Moves recordings that are still cut into the longest unused time if more of them plays there. Dialogue waits for
- * its clip, and with manually timed captions it stays where it is.
+ * Moves recordings that are still cut into unused time if more of them plays there: narration into the longest,
+ * and dialogue first, as close to its clip or caption as it can be heard. With manually timed captions it must then
+ * match them better, too.
  */
 function fillGaps<T extends VoiceoverLine>(plan: Array<Placed<T>>, bounds: number[], fixed?: Map<T, number>): Array<Placed<T>> {
   const end = bounds.at(-1)!;
   const placed = plan.map(([line, start]): [T, number, number] => [line, start, Math.min(line.ms, Math.max(0, end - start))]);
   for (let changed = true; changed;) {
     changed = false;
-    for (const entry of placed) {
-      const [line, , plays] = entry;
-      if (line.ms - plays <= 50 || line.cues) continue;
-      let free = line.clipIndex === undefined ? 0 : bounds[line.clipIndex];
+    for (const entry of placed.toSorted(([a], [b]) => Number(a.clipIndex === undefined) - Number(b.clipIndex === undefined))) {
+      const [line, now, plays] = entry;
+      if (line.ms - plays <= 50) continue;
+      const due = line.clipIndex === undefined ? undefined : dueAt(line, bounds);
+      const worth = (start: number, ms: number) => due === undefined ? ms : Math.min(line.ms, ms) - Math.max(0, start - due);
+      let free = due ?? 0;
       let best: [number, number] = [0, 0];
       const others = placed.filter(other => other !== entry && other[2] > 0).sort((a, b) => a[1] - b[1]);
       for (const [start, stop] of [...others.map(([, from, ms]) => [from, from + ms]), [end, end]]) {
-        if (start - free > best[1]) best = [free, start - free];
+        if (start > free && (!best[1] || worth(free, start - free) > worth(...best))) best = [free, start - free];
         free = Math.max(free, stop);
       }
       const fits = Math.min(line.ms, best[1]);
-      if (fits - plays <= 50) continue;
+      if (fits - plays <= 50 || worth(best[0], fits) <= worth(now, plays)) continue;
+      if (offCue(line, best[0], line.ms - fits, bounds) > offCue(line, now, line.ms - plays, bounds)) continue;
       entry.splice(1, 2, best[0], fits);
       changed = true;
     }

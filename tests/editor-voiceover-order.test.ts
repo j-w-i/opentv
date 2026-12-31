@@ -49,6 +49,8 @@ interface ExportCase {
   plays?: Record<string, number>;
   /** Manually timed captions of B, in seconds from the start of its clip. */
   captions?: Array<[number, number]>;
+  /** Manually timed caption of O. */
+  opening?: [number, number];
   /** Manually timed caption of another speaker in the clip of B. */
   other?: [number, number];
   /** Replacement for all captions, in seconds from the start of the export. */
@@ -108,9 +110,14 @@ const cases: ExportCase[] = [
   // There, B plays in its own caption. Moving O to its clip must not put B in the caption of the other speaker.
   { clips: [3, 3], voices: [['B', 0.8], ['Z', 1], ['O', 0.8]], starts: { O: 0, B: 3, Z: 3.8 }, storyboard: { O: 0, Z: 3, B: 4 }, captions: [[0, 0.8]], other: [1, 2] },
   { clips: [3, 3], voices: [['B', 0.8], ['Z', 2], ['O', 0.8]], starts: { O: 0, B: 3, Z: 3.8 }, storyboard: { O: 0, Z: 3, B: 5 }, captions: [[0, 0.8]], other: [2, 3] },
+  // An opening line that is longer than its clip plays there, too. It gives up only its overrun, or delays B by it.
+  ...[5, 5.01, 5.1].map(opening => ({
+    clips: [5, 5], voices: [['B', 4.4], ['O', opening]] as Array<[string, number]>, starts: { O: 0, B: 5 }, storyboard: { O: 0, B: opening }, plays: { O: 5 },
+    captions: [[0, 4.4]] as Array<[number, number]>, opening: [0, 5] as [number, number],
+  })),
 ];
 
-for (const { clips, voices, starts, storyboard, plays, captions, other, replacement } of cases) {
+for (const { clips, voices, starts, storyboard, plays, captions, opening, other, replacement } of cases) {
   const total = clips.reduce((sum, sec) => sum + sec, 0);
   const last = clips.length - 1;
   test(`#940: ZIP export of ${clips.join('s+')}s clips plays ${voices.map(([id, sec]) => `${id} ${sec}s`).join(', ')} ${captions ? `with captions at ${captions.map(cue => cue.join('–')).join(', ')} s${other ? ` and another speaker's at ${other.join('–')} s` : ''}` : replacement ? 'with replacement subtitles' : 'in full'}`, async t => {
@@ -144,7 +151,8 @@ for (const { clips, voices, starts, storyboard, plays, captions, other, replacem
       data: {
         label: 'Script', nodeType: 'script', status: 'completed',
         scriptShots: [
-          ...(starts.O === undefined ? [] : [{ id: 'so', index: 1, title: 'O', scene: 'O', visualPrompt: 'O', durationSec: clips[0], dialogue: 'Caption O', videoNodeId: 'clip-0', audioNodeId: 'O' }]),
+          ...(starts.O === undefined ? [] : [{ id: 'so', index: 1, title: 'O', scene: 'O', visualPrompt: 'O', durationSec: clips[0], dialogue: 'Caption O', videoNodeId: 'clip-0', audioNodeId: 'O',
+            ...(opening ? { lines: [{ startSec: opening[0], endSec: opening[1], text: 'Caption O', speakerName: 'O' }] } : {}) }]),
           {
             id: 'sb', index: last + 1, title: 'B', scene: 'B', visualPrompt: 'B', durationSec: clips[last], dialogue: 'Caption B', videoNodeId: `clip-${last}`, audioNodeId: 'B',
             ...(captions ? {
@@ -210,6 +218,12 @@ for (const { clips, voices, starts, storyboard, plays, captions, other, replacem
     }
   });
 }
+
+test('#940: dialogue that is cut returns to its own clip before narration fills the time there', () => {
+  const [opening, next, first, second]: VoiceoverLine[] = [{ ms: 1010, clipIndex: 0 }, { ms: 1200, clipIndex: 1 }, { ms: 1200 }, { ms: 1500 }];
+  const plan = planVoiceovers([next, first, second, opening], [0, 1000, 2000, 3000]);
+  assert.deepEqual(plan.slice(0, 3), [[opening, 0, 1000], [next, 1000], [first, 2200]]);
+});
 
 test('#940: recordings that fit around synchronized dialogue are never cut, over generated durations and orders', () => {
   let reordered = 0;
