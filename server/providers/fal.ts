@@ -108,7 +108,7 @@ export async function listFalModels(options: {
 }
 
 /** What `downloadMediaOutput` can read: an absolute web address, a data URL or bare base64. */
-const isDownloadable = (output: string) => /^https?:$/.test(URL.parse(output)?.protocol ?? '') ||
+const isDownloadable = (output: string) => (/^https?:\/\//i.test(output) && URL.canParse(output)) ||
   /^data:[^;]+;base64,./is.test(output) || /^[A-Za-z0-9+/=\s]{64,}$/.test(output);
 
 function extractFalOutputs(result: any, modality: ModelModality): string[] {

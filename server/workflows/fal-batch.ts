@@ -45,7 +45,10 @@ export function falResumeState(
   const batch = orders.filter(o => o.fal?.batchId === a.fal!.batchId && !o.supersededBy && !skip.has(o.id));
   if (batch.some(o => o.status === 'pending' || o.status === 'succeeded')) return;
   const res = collectBatch(batch, n, count, true);
-  if (!res || res.done === 0 || res.done >= count || (res.maxIdx >= 0 && res.maxIdx < (n.data.takeHistory?.length ?? 0) - 1)) return;
+  // A newer take ends the batch. The late video of a superseded order is only added to the history.
+  const late = new Set(orders.filter(o => o.supersededBy).map(o => o.take.id));
+  const newest = (n.data.takeHistory ?? []).findLastIndex(t => !late.has(t.id));
+  if (!res || res.done === 0 || res.done >= count || (res.maxIdx >= 0 && res.maxIdx < newest)) return;
   return { batchId: a.fal.batchId, startIndex: res.done, savedRefs: res.refs };
 }
 

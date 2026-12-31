@@ -8,7 +8,7 @@ import { createWorkflowProviderAdapter } from '../server/providers/store.ts';
 import { WorkflowExecutor } from '../server/workflows/executor.ts';
 import { restoredVideoPatch } from '../server/workflows/video-output.ts';
 import { makeValidPng, VALID_MP4_BUFFER } from './fixtures/media.ts';
-import { createMockFalQueue, mediaBaseUrl, setupFalProject } from './fixtures/fal-queue.ts';
+import { createMockFalQueue, mediaBaseUrl, modelId, setupFalProject } from './fixtures/fal-queue.ts';
 
 for (const batchCount of [1, 2, 4] as const) {
   test(`retrying an unchanged Fal batch of ${batchCount} after a lost first response never silently resubmits and requires confirmation`, async t => {
@@ -987,6 +987,7 @@ const unusableResults = {
   'blank-url': () => Response.json({ video: { url: '  ' } }),
   'relative-url': () => Response.json({ video: { url: '/files/clip.mp4' } }),
   'unsupported-url': () => Response.json({ videos: [{ url: 'ftp://files.example/clip.mp4' }, { url: 'https://' }] }),
+  'malformed-url': () => Response.json({ videos: [{ url: 'http:clip.mp4' }, { url: 'https:/files.example/clip.mp4' }] }),
   'no-content': () => new Response(null, { status: 204 }),
   html: () => new Response('<!doctype html><title>Gateway</title>', { headers: { 'content-type': 'text/html' } }),
   'truncated-json': () => new Response('{"video":{"url":"https://v3.fal.media/fi', { headers: { 'content-type': 'application/json' } }),
@@ -1269,4 +1270,57 @@ for (const item of [1, 2]) {
     assert.equal(node.data.outputAssets?.length, 4);
     assert.equal(queue.posts.length, 4, 'an ordinary retry buys only the missing videos');
   });
+}
+
+for (const third of ['recovered later', 'recovered first', 'confirmed again'] as const) {
+  test(`recovering an older superseded order keeps the progress of a 4-video Fal batch (third video: ${third})`, async t => {
+    const { projectId, canvasId, nodeId, session, reopen } = await setupFalProject(t, 1);
+    let offline = true;
+    const queue = createMockFalQueue(t, {
+      onPost: num => (num === 5 && third === 'confirmed again' ? 'drop' : undefined),
+      onStatus: record => (offline && ['fal-req-1', 'fal-req-5'].includes(record.requestId) ? 'drop' : undefined),
+    });
+    const edit = (data: object) => session.store.updateNode(projectId, canvasId, nodeId, { data });
+    await assert.rejects(session.executor.runNode(projectId, canvasId, nodeId));
+    const [old] = (await session.store.getProject(projectId)).videoOrders!;
+    await edit({ durationSec: 10 });
+    await session.executor.runNode(projectId, canvasId, nodeId, { confirmedVideoOrderId: old.id });
+    await edit({ batchCount: 4 });
+    await assert.rejects(session.executor.runNode(projectId, canvasId, nodeId));
+    assert.equal(queue.posts.length, 5, 'the batch stops at its third video');
+
+    const reopened = await reopen();
+    offline = false;
+    const interrupted = (await reopened.store.getProject(projectId)).videoOrders!.at(-1)!;
+    if (third === 'recovered first') await reopened.executor.recoverVideoOrder(projectId, interrupted.id);
+    await reopened.executor.recoverVideoOrder(projectId, old.id);
+    const { node } = await reopened.executor.runNode(projectId, canvasId, nodeId,
+      third === 'confirmed again' ? { confirmedVideoOrderId: interrupted.id } : {});
+    assert.equal(queue.posts.length, third === 'confirmed again' ? 7 : 6, 'only the missing videos are bought');
+    assert.equal(node.data.outputAssets?.length, 4);
+    assert.equal(node.data.takeHistory?.length, 6);
+  });
+}
+
+for (const step of ['status', 'result', 'download'] as const) {
+  for (const model of [undefined, '', modelId]) {
+    test(`a 2-video Fal batch interrupted at the second ${step} finishes with two submissions (model: ${JSON.stringify(model)})`, async t => {
+      const { projectId, canvasId, nodeId, session, reopen } = await setupFalProject(t, 2);
+      let offline = true;
+      const drop = (at: typeof step, second: boolean) => (offline && at === step && second ? 'drop' : undefined);
+      const queue = createMockFalQueue(t, {
+        onStatus: record => drop('status', record.requestId === 'fal-req-2'),
+        onResult: record => drop('result', record.requestId === 'fal-req-2'),
+        onDownload: url => drop('download', url.endsWith('/clip-2.mp4')),
+      });
+      await assert.rejects(session.executor.runNode(projectId, canvasId, nodeId));
+      const reopened = await reopen();
+      offline = false;
+      await reopened.store.updateNode(projectId, canvasId, nodeId, { data: { model } });
+      const { node } = await reopened.executor.runNode(projectId, canvasId, nodeId);
+      assert.equal(queue.posts.length, 2);
+      assert.equal(node.data.outputAssets?.length, 2);
+      assert.equal(node.data.takeHistory?.length, 2);
+    });
+  }
 }
