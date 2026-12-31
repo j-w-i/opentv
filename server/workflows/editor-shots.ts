@@ -242,18 +242,17 @@ export function planVoiceovers<T extends VoiceoverLine>(lines: T[], bounds: numb
 }
 
 /**
- * Moves recordings of which less than 500 ms would play into the longest unused time, as far as they fit there.
- * Dialogue waits for its clip, and with manually timed captions it stays where it is.
+ * Moves recordings that are still cut into the longest unused time if more of them plays there. Dialogue waits for
+ * its clip, and with manually timed captions it stays where it is.
  */
-function fillGaps<T extends VoiceoverLine>(plan: Array<Placed<T>>, bounds: number[]): Array<Placed<T>> {
+function fillGaps<T extends VoiceoverLine>(plan: Array<Placed<T>>, bounds: number[], fixed?: Map<T, number>): Array<Placed<T>> {
   const end = bounds.at(-1)!;
   const placed = plan.map(([line, start]): [T, number, number] => [line, start, Math.min(line.ms, Math.max(0, end - start))]);
   for (let changed = true; changed;) {
     changed = false;
     for (const entry of placed) {
       const [line, , plays] = entry;
-      const audible = Math.min(500, line.ms - 50);
-      if (plays >= audible || line.cues) continue;
+      if (line.ms - plays <= 50 || line.cues) continue;
       let free = line.clipIndex === undefined ? 0 : bounds[line.clipIndex];
       let best: [number, number] = [0, 0];
       const others = placed.filter(other => other !== entry && other[2] > 0).sort((a, b) => a[1] - b[1]);
@@ -262,12 +261,51 @@ function fillGaps<T extends VoiceoverLine>(plan: Array<Placed<T>>, bounds: numbe
         free = Math.max(free, stop);
       }
       const fits = Math.min(line.ms, best[1]);
-      if (fits < audible) continue;
+      if (fits - plays <= 50) continue;
       entry.splice(1, 2, best[0], fits);
       changed = true;
     }
   }
-  return placed.sort(([, a], [, b]) => a - b).map(([line, start, plays]) => plays < Math.min(line.ms, end - start) ? [line, start, plays] : [line, start]);
+  return shareGaps(placed, end, fixed).sort(([, a], [, b]) => a - b).map(([line, start, plays]) => plays < Math.min(line.ms, end - start) ? [line, start, plays] : [line, start]);
+}
+
+/**
+ * Shares the time between dialogue out anew if more narration plays that way, for example if a short recording has
+ * the time that a longer one needs. Recordings that play in full still do.
+ */
+function shareGaps<T extends VoiceoverLine>(placed: Array<[T, number, number]>, end: number, fixed?: Map<T, number>): Array<[T, number, number]> {
+  const stays = ([line, , plays]: [T, number, number]) => plays > 0 && (line.clipIndex !== undefined || Boolean(fixed?.has(line)));
+  const gaps: Array<[number, number]> = [];
+  let free = 0;
+  for (const [, start, plays] of placed.filter(stays).sort(([, a], [, b]) => a - b)) {
+    if (start > free) gaps.push([free, start]);
+    free = Math.max(free, start + plays);
+  }
+  if (end > free) gaps.push([free, end]);
+  // Recordings that play in full come first in each gap, so only the last one can be cut.
+  const whole = ([line, , plays]: [T, number, number]) => line.ms - plays <= 50;
+  const narration = placed.filter(entry => !stays(entry) && entry[0].clipIndex === undefined);
+  if (narration.every(whole)) return placed;
+  narration.sort((a, b) => Number(whole(b)) - Number(whole(a)) || a[1] - b[1]);
+  let most = narration.reduce((sum, [, , plays]) => sum + plays, 0) + 50;
+  let best = placed;
+  let tries = 5000;
+  const share = (next: number, used: number[], total: number, entries: Array<[T, number, number]>) => {
+    if (tries-- < 0) return;
+    if (next === narration.length) {
+      if (total > most) [most, best] = [total, [...placed.filter(entry => !narration.includes(entry)), ...entries]];
+      return;
+    }
+    const [line] = narration[next];
+    for (const [i, [from, to]] of gaps.entries()) {
+      const start = from + used[i];
+      const plays = Math.min(line.ms, Math.max(0, to - start));
+      if (whole(narration[next]) && line.ms - plays > 50) continue;
+      share(next + 1, used.with(i, used[i] + Math.max(500, line.ms)), total + plays, [...entries, [line, plays ? start : end, plays]]);
+    }
+  };
+  share(0, gaps.map(() => 0), 0, []);
+  return best;
 }
 
 /**
@@ -280,7 +318,8 @@ export function planReplacedCaptions<T extends VoiceoverLine>(lines: T[], bounds
   if (current.lost <= 50) return undefined;
   const heard = [...current.lines].filter(([, { lost }]) => !lost).map(([line, { start }]): [T, number] => [line, start]);
   const search = (fixed: Array<[T, number]>) => {
-    const plan = fillGaps(searchPlan(lines, bounds, new Map(fixed)), bounds);
+    const starts = new Map(fixed);
+    const plan = fillGaps(searchPlan(lines, bounds, starts), bounds, starts);
     return { plan, lost: plan.reduce((sum, [{ ms }, start, plays = bounds.at(-1)! - start]) => sum + ms - Math.min(ms, Math.max(0, plays)), 0) };
   };
   const kept = search(heard);

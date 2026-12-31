@@ -68,9 +68,15 @@ const cases: ExportCase[] = [
   // An opening line fills its whole clip, so it outlasts its automatic caption without being delayed.
   { clips: [1, 2, 4], voices: [['O', 1], ['B', 1.9], ['Z', 3.6]], starts: { O: 0, Z: 1, B: 4.6 } },
   { clips: [1, 2, 4], voices: [['O', 1], ['Z', 3.6], ['B', 1.9]], starts: { O: 0, Z: 1, B: 4.6 } },
-  // A manually timed caption ends with its recording. Narration that does not fit cannot delay it.
-  { clips: [3, 4], voices: [['B', 1.9], ['Z', 4.4]], starts: { B: 3, Z: 4.9 }, captions: [[0, 1.9]] },
-  // Narration that would not be heard at all plays before the dialogue, and stops when that starts.
+  // A manually timed caption ends with its recording. Narration that does not fit cannot delay it. It plays where
+  // most of it can be heard, and stops when the dialogue starts.
+  { clips: [3, 4], voices: [['B', 1.9], ['Z', 4.4]], starts: { Z: 0, B: 3 }, plays: { Z: 3 }, captions: [[0, 1.9]] },
+  ...[4.4, 4.5, 4.51].map(dialogue => ({
+    clips: [5, 5], voices: [['B', dialogue], ['Z', 5.1]] as Array<[string, number]>, starts: { Z: 0, B: 5 }, plays: { Z: 5 }, captions: [[0, dialogue]] as Array<[number, number]>,
+  })),
+  // The longer recording gets the longer gap if the shorter one still plays in full.
+  { clips: [2, 3], voices: [['B', 1.2], ['Y', 0.6], ['Z', 3.8]], starts: { Z: 0, B: 2, Y: 3.2 }, plays: { Z: 2 } },
+  { clips: [1, 1], voices: [['B', 0.5], ['Z', 1.2]], starts: { Z: 0, B: 1 }, plays: { Z: 1 }, replacement: [1, 1.5] },
   { clips: [1, 1], voices: [['B', 1], ['Z', 1.01]], starts: { Z: 0, B: 1 }, plays: { Z: 1 }, captions: [[0, 1]] },
   { clips: [1, 1], voices: [['Z', 1.01], ['B', 1]], starts: { Z: 0, B: 1.01 }, captions: [[0, 1]] },
   { clips: [2, 2], voices: [['B', 2], ['Z', 2.01]], starts: { Z: 0, B: 2 }, plays: { Z: 2 }, captions: [[0, 2]] },

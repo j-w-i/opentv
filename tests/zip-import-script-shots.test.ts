@@ -1083,7 +1083,7 @@ for (const directScript of [true, false]) {
 }
 
 for (const overflowDur of [2.2, 2.99, 3.5]) {
-  test(`#940 regression (${overflowDur}s overflow): bound clip 3 stays aligned at 2s when later standalone does not fit any gap`, async t => {
+  test(`#940 regression (${overflowDur}s overflow): bound clip 3 stays aligned at 2s while longer standalone fills the time before it`, async t => {
     const { server, clipBytes, seedAsset, stitchCanvas } = await setupBundleFixture(t);
     const { project, canvas } = await server.store.createProject({ name: `Overflow ${overflowDur}` });
 
@@ -1134,10 +1134,11 @@ for (const overflowDur of [2.2, 2.99, 3.5]) {
     const { srt, pcm } = await inspectRenderedMp4(await stitchCanvas(project.id, updated, { nodeId: 'editor' }));
 
     assert.match(srt, /00:00:02,000 --> .*\r?\nCaption C/);
-    assert.equal(toneAudible(pcm, 0.2, 400), false, 'overflow standalone must not jump ahead of already-aligned bound C');
+    assert.equal(toneAudible(pcm, 0.2, 400), true, 'overflow standalone must play where most of it can be heard');
+    assert.equal(toneAudible(pcm, 1.85, 400), true, 'overflow standalone must play until bound C starts');
+    assert.equal(toneAudible(pcm, 2.1, 400), false, 'overflow standalone must stop when bound C starts');
     assert.equal(toneAudible(pcm, 2.1, 600), true, 'bound C (600Hz) must remain aligned at 2s');
     assert.equal(toneAudible(pcm, 2.55, 600), true, 'bound C tail must play cleanly');
-    assert.equal(toneAudible(pcm, 3.1, 400), true, 'later standalone (400Hz) starts after bound C on clip D');
   });
 }
 
