@@ -13,6 +13,7 @@ import { createHash, createPublicKey } from 'node:crypto';
 import roots from '../config/runtime-config-roots.json' with { type: 'json' };
 import { build } from 'esbuild';
 import { mainBrand } from './main-brand.mjs';
+import { piYaml } from './pi-yaml.mjs';
 import { access, chmod, copyFile, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { vela } from './check-vela.mjs';
@@ -137,7 +138,7 @@ const { metafile } = await build({
   metafile: true,
   // The SDK embeds its own dev and internal CDN origins. Replace only those
   // literals in the dependency, keeping the production public CDN untouched.
-  plugins: [{
+  plugins: [piYaml, {
     name: 'prism-origins',
     setup(builder) {
       const { prism } = JSON.parse(testDefines.__OPENTV_TEST_ENDPOINTS__);
@@ -158,12 +159,8 @@ const { metafile } = await build({
   outExtension: { '.js': '.mjs' },
   format: 'esm',
   splitting: true,
-  // The UMD factory hides relative require calls from esbuild, and pi's frontmatter parser
-  // would otherwise bundle a second copy of yaml alongside the server's.
-  alias: {
-    'jsonc-parser': 'jsonc-parser/lib/esm/main.js',
-    yaml: fileURLToPath(import.meta.resolve('yaml')),
-  },
+  // The UMD factory hides relative require calls from esbuild.
+  alias: { 'jsonc-parser': 'jsonc-parser/lib/esm/main.js' },
   // Use pi's embedded module loader and jiti/static, which bundles Babel
   // instead of requiring ../dist/babel.cjs relative to a generated chunk.
   ...environment,

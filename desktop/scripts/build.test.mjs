@@ -12,6 +12,7 @@ import path from 'node:path';
 import { test } from 'node:test';
 import { build } from 'esbuild';
 import { mainBrand } from './main-brand.mjs';
+import { piYaml } from './pi-yaml.mjs';
 import { Arch, MacPackager, Packager, WinPackager } from 'electron-builder';
 import { getWindowsInstallationDirName } from 'app-builder-lib/out/targets/targetUtil.js';
 import { stageH3, useBundledEncoder } from './build-h3.mjs';
@@ -553,6 +554,35 @@ test('external source maps and deterministic Debug IDs stay separate from instal
   for (const from of ['.stage', '../web/dist']) {
     assert.ok(config.extraResources.find(entry => entry.from === from).filter.includes('!**/*.map'));
   }
+});
+
+test('the sidecar keeps the yaml release that pi pins for skill frontmatter', async t => {
+  const entry = path.join(import.meta.dirname, '../../node_modules/@earendil-works/pi-coding-agent/dist/utils/frontmatter.js');
+  const pinned = await import(pathToFileURL(entry).href);
+  const root = await mkdtemp(path.join(os.tmpdir(), 'opentv-yaml-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const outfile = path.join(root, 'frontmatter.mjs');
+  await build({
+    entryPoints: [entry], outfile, bundle: true, platform: 'node', format: 'esm', plugins: [piYaml],
+    banner: { js: "import { createRequire } from 'node:module'; const require = createRequire(import.meta.url);" },
+  });
+  const bundled = await import(pathToFileURL(outfile).href);
+  const read = ({ parseFrontmatter }, yaml) => {
+    try { return parseFrontmatter('---\n' + yaml + '\n---\nBody'); } catch (error) { return [error.name, error.message]; }
+  };
+  const merged = 'a: &a { n: 1 }\nlist:\n' + '  - { !!merge <<: *a, m: 2 }\n'.repeat(120);
+  for (const yaml of [
+    'name: plain\ndescription: folded\n  over lines\n\n  and paragraphs',
+    'a: "tabs\t \n\n \t and \\\n  escapes\\n"\nb: \'it\'\'s  \n  single\'',
+    'a: |\n  literal\n   text\nb: >-\n  folded\n  text',
+    'a: 012\nb: 0o14\nc: yes\nd: ~\ne: 1e3\nf: 2026-01-01\ng: !!binary aGk=',
+    'a: &a { n: 1 }\nb: *a\nc: [*a, *a]', 'a: &a [*a]', 'a: *missing', 'a: "unclosed',
+    'a: &a [x, x]\nb: &b [*a, *a]\nc: [' + '*b, '.repeat(120) + ']', merged,
+  ]) {
+    assert.deepEqual(read(bundled, yaml), read(pinned, yaml), yaml.slice(0, 80));
+  }
+  // The server's release rejects this one, so a shared copy would change how a skill loads.
+  assert.equal(read(bundled, merged).frontmatter?.list.length, 120);
 });
 
 test('NSIS refreshes only retained shortcuts owned by this installation', async () => {
