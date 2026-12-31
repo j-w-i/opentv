@@ -158,6 +158,13 @@ test('#940: narration keeps the canvas order if every recording can be heard tha
   assert.deepEqual(planVoiceovers([z, bound, y, x], [0, 2000, 6000]), [[z, 0], [bound, 2800], [y, 4000], [x, 4600]]);
 });
 
+test('#940: a recording is never dropped to cut less of the others', () => {
+  const [s1, s2, s3] = [300, 4000, 700].map(ms => ({ ms, clipIndex: undefined }));
+  const bound = { ms: 1600, clipIndex: 1 };
+  const plan = planVoiceovers([s1, s2, bound, s3], [0, 2000, 6000]);
+  for (const [line, start] of plan) assert.ok(6000 - start >= line.ms * 0.4, `${line.ms} ms recording starts at ${start}`);
+});
+
 test('#940: a cancelled export stops probing the remaining clips and recordings', { skip: process.platform === 'win32' }, async t => {
   const root = await mkdtemp(path.join(os.tmpdir(), 'editor-voice-cancel-'));
   const { ffprobe } = await resolveMediaBinaries();
@@ -182,6 +189,7 @@ test('#940: a cancelled export stops probing the remaining clips and recordings'
 
   for (const [name, run] of Object.entries({
     'planning clips': (signal: AbortSignal) => orderIndexedVoiceovers(tracks, videos, signal),
+    'planning recordings': (signal: AbortSignal) => orderIndexedVoiceovers(tracks, [{ path: picture }, { path: picture }], signal),
     'aligning clips': (signal: AbortSignal) => alignSequentialAudioTracks(videos, tracks, signal),
     'aligning recordings': (signal: AbortSignal) => alignSequentialAudioTracks([{ path: picture }], tracks, signal),
   })) {

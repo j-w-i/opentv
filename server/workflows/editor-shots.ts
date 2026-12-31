@@ -212,7 +212,8 @@ export function planVoiceovers<T extends VoiceoverLine>(base: T[], bounds: numbe
         }
       }
     }
-    if (moved.unheard < best.unheard || best.lost - moved.lost > 50 || best.late - moved.late > 500) best = moved;
+    if (better(moved, best) &&
+      (moved.unheard < best.unheard || best.lost - moved.lost > 50 || best.late - moved.late > 500)) best = moved;
   }
   return Array.from(best.lines, ([line, { start }]) => [line, start]);
 }
@@ -229,11 +230,13 @@ export async function orderIndexedVoiceovers<
   // Without a measured timeline, keep the canvas order and let alignment place it.
   const bounds = await clipBounds(clips, file => probeMedia(file, signal), keepClipAudio, true, signal);
   if (bounds) {
-    const lines = await Promise.all(planned.map(async track => {
+    const lines: Array<{ track: T; clipIndex?: number; ms: number }> = [];
+    for (const track of planned) {
+      signal?.throwIfAborted();
       // fail-open: like alignment, assume 3 s for a recording that cannot be measured
       const probe = await probeMedia(track.path, signal).catch(() => undefined);
-      return { track, clipIndex: track.clipIndex, ms: Math.round((probe?.durationSec || 3) * 1000) };
-    }));
+      lines.push({ track, clipIndex: track.clipIndex, ms: Math.round((probe?.durationSec || 3) * 1000) });
+    }
     signal?.throwIfAborted();
     planned = planVoiceovers(lines, bounds.map(sec => Math.round(sec * 1000))).map(([{ track, ms }, start]) => (
       { ...track, startSec: start / 1000, scheduledEndSec: (start + Math.max(500, ms)) / 1000 }));
