@@ -184,6 +184,7 @@ import { lazyRemake, mountLazyRemake } from './remake/lazy.ts';
 import { lazyInteractive, mountLazyInteractive } from './interactive/lazy.ts';
 import { HttpJobs, archiveDisposition, operationFailure, type JobLimits } from './workflows/http-jobs.ts';
 import { editorDimensions, editorRenderSettings } from './workflows/editor-render.ts';
+import { orderIndexedVoiceovers } from './workflows/editor-shots.ts';
 import { NodeValidationError, WorkflowExecutor } from './workflows/executor.ts';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -1813,13 +1814,8 @@ export async function createServer(
           });
         }
         signal?.throwIfAborted();
-        // Sequential alignment advances a shared voice cursor. Sort only indexed voice slots,
-        // leaving explicit standalone files, music and sound effects in their original places.
-        const indexedVoice = (track: StitchAudioInput) => track.role === 'voiceover' && track.clipIndex !== undefined;
-        const voices = rawAudios.filter(indexedVoice).sort((a, b) => a.clipIndex! - b.clipIndex!);
-        let nextVoice = 0;
         absAudios = await ffmpegMedia.alignSequentialAudioTracks(
-          absClips, rawAudios.map(track => indexedVoice(track) ? voices[nextVoice++] : track), signal, effectiveKeepClipAudio,
+          absClips, await orderIndexedVoiceovers(rawAudios, absClips, effectiveKeepClipAudio), signal, effectiveKeepClipAudio,
         );
       }
 

@@ -1368,7 +1368,7 @@ for (const { clipDur = 1, boundDur, standaloneDur } of [
         kind: 'audio', name: 'st.wav', durationSec: standaloneDur, role: 'voiceover',
       });
 
-      // Recording order follows canvas position, not edge order.
+      // Recording order follows canvas position in an editor and node order in the storyboard, not edge order.
       const audBound: CanvasNode = { id: 'aud-b', type: 'audio', position: { x: boundFirst ? 100 : 200, y: 200 }, data: { label: 'Voice B', nodeType: 'audio', status: 'completed', audioTrackKind: 'voiceover', outputAssets: [voiceB] } };
       const audStandalone: CanvasNode = { id: 'aud-st', type: 'audio', position: { x: boundFirst ? 200 : 100, y: 200 }, data: { label: 'Standalone', nodeType: 'audio', status: 'completed', audioTrackKind: 'voiceover', outputAssets: [standalone] } };
       const nodes: CanvasNode[] = [
@@ -1387,8 +1387,7 @@ for (const { clipDur = 1, boundDur, standaloneDur } of [
         },
         { id: 'vid-a', type: 'video', position: { x: 100, y: 0 }, data: { label: 'Clip A', nodeType: 'video', status: 'completed', outputAssets: [vidA] } },
         { id: 'vid-b', type: 'video', position: { x: 200, y: 0 }, data: { label: 'Clip B', nodeType: 'video', status: 'completed', outputAssets: [vidB] } },
-        audBound,
-        audStandalone,
+        ...(boundFirst ? [audBound, audStandalone] : [audStandalone, audBound]),
         { id: 'editor', type: 'editor', position: { x: 500, y: 0 }, data: { label: 'Editor', nodeType: 'editor', status: 'idle', width: 160, height: 90, aspectRatio: '16:9' } },
       ];
       const edges: CanvasDocument['edges'] = [
@@ -1406,13 +1405,21 @@ for (const { clipDur = 1, boundDur, standaloneDur } of [
       const importedEditor = imported.nodes.find(n => n.type === 'editor');
       assert.ok(importedEditor, 'imported canvas must have editor node');
 
-      const { srt, pcm } = await inspectRenderedMp4(await stitchCanvas(dstProject.id, imported, { nodeId: importedEditor.id }));
+      // The storyboard's Stitch All sends the paths of its clips and recordings instead of an editor.
+      const stitchAll = canvasSources(imported.nodes, true, imported.edges);
+      const requests = {
+        editor: { nodeId: importedEditor.id },
+        storyboard: { clipPaths: stitchAll.sources.map(a => a.relativePath), audioPaths: stitchAll.audioAssets.map(a => a.relativePath) },
+      };
       const boundAudibleEnd = Math.min(2 * clipDur, standaloneDur + boundDur);
-      assert.match(srt, new RegExp(`00:00:0${clipDur},000 --> .*\\r?\\nCaption B`));
-      assert.equal(toneAudible(pcm, 0.1, 400), true, 'standalone (400Hz) must start on clip A');
-      assert.equal(toneAudible(pcm, standaloneDur - 0.12, 400), true, `standalone ${standaloneDur}s tail must survive in full`);
-      assert.equal(toneAudible(pcm, standaloneDur + 0.08, 800), true, 'bound B (800Hz) must start inside clip B right after standalone');
-      assert.equal(toneAudible(pcm, boundAudibleEnd - 0.12, 800), true, 'bound B (800Hz) must survive through its audible end within clip B');
+      for (const [from, body] of Object.entries(requests)) {
+        const { srt, pcm } = await inspectRenderedMp4(await stitchCanvas(dstProject.id, imported, body));
+        assert.match(srt, new RegExp(`00:00:0${clipDur},000 --> .*\\r?\\nCaption B`), from);
+        assert.equal(toneAudible(pcm, 0.1, 400), true, `${from}: standalone (400Hz) must start on clip A`);
+        assert.equal(toneAudible(pcm, standaloneDur - 0.12, 400), true, `${from}: standalone ${standaloneDur}s tail must survive in full`);
+        assert.equal(toneAudible(pcm, standaloneDur + 0.08, 800), true, `${from}: bound B (800Hz) must start inside clip B right after standalone`);
+        assert.equal(toneAudible(pcm, boundAudibleEnd - 0.12, 800), true, `${from}: bound B (800Hz) must survive through its audible end within clip B`);
+      }
     });
   }
 }

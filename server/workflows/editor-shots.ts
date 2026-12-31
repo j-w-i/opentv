@@ -120,7 +120,7 @@ function playInOrder<T extends VoiceoverLine>(order: T[], bounds: number[], pack
     if (lost > line.ms * 0.6) plan.unheard++;
     left -= line.ms;
     free = start + Math.max(500, line.ms);
-    slot = Math.max(slot, line.clipIndex ?? slot) + 1;
+    slot = line.clipIndex === undefined ? slot + 1 : Math.max(slot, line.clipIndex + 1);
   }
   return plan;
 }

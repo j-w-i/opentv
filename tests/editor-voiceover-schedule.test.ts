@@ -701,7 +701,7 @@ function canvasOrderStarts(lines: VoiceoverLine[], bounds: number[]): Array<[Voi
   return lines.map(line => {
     const start = Math.max(free, line.clipIndex === undefined ? bounds.slice(0, -1)[slot] ?? free : bounds[line.clipIndex]);
     free = start + Math.max(500, line.ms);
-    slot = Math.max(slot, line.clipIndex ?? slot) + 1;
+    slot = line.clipIndex === undefined ? slot + 1 : Math.max(slot, line.clipIndex + 1);
     return [line, start];
   });
 }
@@ -776,4 +776,13 @@ test('#940: narration slightly longer than the first clip loses no more than the
       }
     }
   }
+});
+
+test('#940: a recording that waited for an earlier one does not push later recordings past their clips', () => {
+  const bounds = [0, 1000, 2000, 3000];
+  const opening: VoiceoverLine = { ms: 300 };
+  const first: VoiceoverLine = { ms: 300, clipIndex: 0 };
+  const middle: VoiceoverLine = { ms: 700 };
+  const last: VoiceoverLine = { ms: 300, clipIndex: 2 };
+  assert.deepEqual(planVoiceovers([opening, first, middle, last], bounds).slice(2), [[middle, 1000], [last, 2000]]);
 });
