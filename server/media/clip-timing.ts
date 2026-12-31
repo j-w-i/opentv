@@ -1,47 +1,55 @@
-import path from 'node:path';
 import type { MediaProbeResult, StitchClipInput } from './ffmpeg.ts';
 
-const IMG_EXT = new Set(['.png', '.jpg', '.jpeg', '.webp', '.gif', '.avif', '.bmp']);
+type ProbeFn = (filePath: string) => Promise<MediaProbeResult>;
 
-/** Probed clip end relative to container start without double-adding offsets on containers lacking stream durations. */
-export function probeClipEndSec(
-  probe: MediaProbeResult,
-  clip: Pick<StitchClipInput, 'muted'>,
-  keepClipAudio = true,
-): number {
-  const vEnd = probe.videoDurationSec && probe.videoDurationSec > 0
-    ? probe.videoDurationSec + (probe.videoStartSec ?? 0) : probe.durationSec;
-  const aEnd = keepClipAudio && probe.hasAudio && clip.muted !== true && probe.audioDurationSec && probe.audioDurationSec > 0
-    ? probe.audioDurationSec + (probe.audioStartSec ?? 0) : 0;
-  return Math.max(0, vEnd, aEnd);
+const IMG_EXT = /\.(png|jpe?g|webp|gif|avif|bmp)$/i;
+
+/** End of the picture or the retained primary audio, whichever is later, from the container start. */
+function measuredEndSec(probe: MediaProbeResult, clip: StitchClipInput, keepClipAudio: boolean): number {
+  // Matroska reports no stream durations, and its container duration already includes the stream offsets.
+  const videoEnd = probe.videoDurationSec ? probe.videoDurationSec + (probe.videoStartSec ?? 0) : probe.durationSec;
+  return keepClipAudio && !clip.muted && probe.audioDurationSec
+    ? Math.max(videoEnd, probe.audioDurationSec + (probe.audioStartSec ?? 0)) : videoEnd;
 }
 
-/** Resolves effective playback duration of a stitch clip to match ffmpeg output. */
-export async function resolveClipPlaybackDurationSec(
+/**
+ * Seconds a clip occupies in the export. Narration and captions share it, so both follow the rendered cut.
+ * Undefined when the duration is unknown, or cannot be measured and `measuredOnly` is set.
+ */
+export async function clipPlaybackSec(
   clip: StitchClipInput,
-  probeFn: (filePath: string, signal?: AbortSignal) => Promise<MediaProbeResult>,
-  opts: { signal?: AbortSignal; requireVideoProbe?: boolean; keepClipAudio?: boolean } = {},
-): Promise<number | null> {
-  if (IMG_EXT.has(path.extname(clip.path).toLowerCase())) {
-    return clip.durationSec && clip.durationSec > 0 ? clip.durationSec : 3;
-  }
-  let avail: number | undefined;
+  probeFn: ProbeFn,
+  keepClipAudio = true,
+  measuredOnly = false,
+): Promise<number | undefined> {
+  const stored = clip.durationSec! > 0 ? clip.durationSec! : undefined;
+  if (IMG_EXT.test(clip.path)) return stored ?? 3;
+  let footage = 0;
   try {
-    const end = probeClipEndSec(await probeFn(clip.path, opts.signal), clip, opts.keepClipAudio ?? true);
-    if (end > 0) avail = end;
+    footage = measuredEndSec(await probeFn(clip.path), clip, keepClipAudio);
   } catch {
     // fail-open: fall back to stored metadata
   }
-  if (opts.requireVideoProbe && avail === undefined) return null;
-  const speed = clip.speed && clip.speed > 0 ? clip.speed : 1;
-  if (clip.trimStartSec !== undefined && clip.trimEndSec !== undefined) {
-    const trim = Math.max(0.2, clip.trimEndSec - clip.trimStartSec);
-    if (avail === undefined) return trim / speed;
-    const rem = Math.max(0, avail - Math.max(0, clip.trimStartSec));
-    return Math.max(0.2, Math.min(trim, rem || avail) / speed);
+  if (measuredOnly && !footage) return undefined;
+  const speed = clip.speed! > 0 ? clip.speed! : 1;
+  const trimStart = Math.max(0, clip.trimStartSec ?? 0);
+  const requested = clip.trimEndSec! > 0 ? Math.max(0.2, clip.trimEndSec! - trimStart) / speed : stored;
+  const available = (footage - trimStart) / speed;
+  return available > 0 ? Math.min(available, requested ?? available) : requested;
+}
+
+/** Cumulative cuts: clip `i` plays from `bounds[i]` to `bounds[i + 1]`. */
+export async function clipBounds(
+  clips: StitchClipInput[],
+  probeFn: ProbeFn,
+  keepClipAudio?: boolean,
+  measuredOnly?: boolean,
+): Promise<number[] | undefined> {
+  const bounds = [0];
+  for (const [index, clip] of clips.entries()) {
+    const seconds = await clipPlaybackSec(clip, probeFn, keepClipAudio, measuredOnly);
+    if (measuredOnly && !seconds) return undefined;
+    bounds.push(bounds[index] + (seconds ?? 5));
   }
-  if (clip.durationSec && clip.durationSec > 0) {
-    return avail !== undefined ? Math.min(clip.durationSec, avail / speed) : clip.durationSec;
-  }
-  return avail !== undefined ? avail / speed : 5;
+  return bounds;
 }

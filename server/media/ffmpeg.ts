@@ -6,7 +6,7 @@ import type { ShotCaption, SubtitleStyleKind } from '../../shared/editor-subtitl
 import { editorAss } from './editor-captions.ts';
 import { probeEncoder, videoEncoderArgs } from './h264-encoder.ts';
 import { hasCompleteStillImage, writePortrait, type StillImageDemuxer } from './image-integrity.ts';
-import { probeClipEndSec, resolveClipPlaybackDurationSec } from './clip-timing.ts';
+import { clipBounds, clipPlaybackSec } from './clip-timing.ts';
 import { runCommand as execFileAsync } from '../child-processes.ts';
 import { existsSync } from 'node:fs';
 import { open, readFile, stat } from 'node:fs/promises';
@@ -185,32 +185,16 @@ export async function buildEditorSrt(
 ): Promise<string> {
   const durations: number[] = [];
   for (const [index, clip] of clips.entries()) {
+    const seconds = await clipPlaybackSec(clip, async name => {
+      const file = path.resolve(name);
+      const probe = sourceProbes.get(file) ?? await ffmpegMedia.probeMedia(file, signal);
+      if (probe.durationSec > 0) sourceProbes.set(file, probe);
+      return probe;
+    }, keepClipAudio) ?? shots[index]?.durationSec;
+    // A transient probe failure must not mask cancellation or skip the renderer's own checks.
     signal?.throwIfAborted();
-    if (clip.durationSec && clip.durationSec > 0) {
-      durations.push(clip.durationSec);
-    } else if (IMAGE_EXTENSIONS.has(path.extname(clip.path).toLowerCase())) {
-      durations.push(3);
-    } else {
-      const file = path.resolve(clip.path);
-      let probe = sourceProbes.get(file);
-      if (!probe) {
-        try {
-          probe = await ffmpegMedia.probeMedia(file, signal);
-        } catch {
-          // A transient failure here must not mask cancellation or skip the renderer's own checks.
-          signal?.throwIfAborted();
-        }
-      }
-      const measured = probe ? probeClipEndSec(probe, clip, keepClipAudio) : 0;
-      if (probe && measured > 0) {
-        sourceProbes.set(file, probe);
-        durations.push(measured);
-      } else {
-        const fallback = shots[index]?.durationSec;
-        if (!fallback || fallback <= 0) throw new Error(`Cannot determine duration for subtitle clip ${index + 1}`);
-        durations.push(fallback);
-      }
-    }
+    if (!(seconds! > 0)) throw new Error(`Cannot determine duration for subtitle clip ${index + 1}`);
+    durations.push(seconds!);
   }
   return buildSrtFromShots(shots, durations);
 }
@@ -975,13 +959,7 @@ export async function alignSequentialAudioTracks(
 ): Promise<StitchAudioInput[]> {
   if (tracks.length === 0) return [];
 
-  const clipStartTimes: number[] = [];
-  let cursor = 0;
-  for (const clip of clips) {
-    signal?.throwIfAborted();
-    clipStartTimes.push(Number(cursor.toFixed(3)));
-    cursor += (await resolveClipPlaybackDurationSec(clip, probeMedia, { signal, keepClipAudio })) ?? 5;
-  }
+  const clipStartTimes = (await clipBounds(clips, file => probeMedia(file, signal), keepClipAudio))!.slice(0, -1);
 
   let voiceoverIdx = 0;
   let nextVoiceoverSec = 0;

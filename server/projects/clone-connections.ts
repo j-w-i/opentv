@@ -19,25 +19,13 @@ export function cloneConnections(source: CanvasGraph, idMap: Map<string, string>
 export function remapScriptShots(nodes: CanvasNode[], idMap: ReadonlyMap<string, string>): void {
   for (const { data } of nodes) {
     for (const shot of data.scriptShots ?? []) {
-      const hadVisual = Boolean(shot.imageNodeId || shot.videoNodeId);
-      if (shot.imageNodeId) {
-        const mapped = idMap.get(shot.imageNodeId);
-        if (mapped) shot.imageNodeId = mapped;
-        else delete shot.imageNodeId;
+      const hadVisual = shot.imageNodeId || shot.videoNodeId;
+      for (const key of ['imageNodeId', 'videoNodeId', 'audioNodeId'] as const) {
+        const mapped = idMap.get(shot[key] ?? '');
+        if (mapped) shot[key] = mapped;
+        else delete shot[key];
       }
-      if (shot.videoNodeId) {
-        const mapped = idMap.get(shot.videoNodeId);
-        if (mapped) shot.videoNodeId = mapped;
-        else delete shot.videoNodeId;
-      }
-      if (hadVisual && !shot.imageNodeId && !shot.videoNodeId) {
-        shot.visualBindingDetached = true;
-      }
-      if (shot.audioNodeId) {
-        const mapped = idMap.get(shot.audioNodeId);
-        if (mapped) shot.audioNodeId = mapped;
-        else delete shot.audioNodeId;
-      }
+      if (hadVisual && !shot.imageNodeId && !shot.videoNodeId) shot.visualBindingDetached = true;
     }
   }
 }

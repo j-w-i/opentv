@@ -8,7 +8,7 @@ import { promisify } from 'node:util';
 import type { AssetRef, CanvasDocument, CanvasNode } from '../shared/types.ts';
 import { exportProjectZip, importCanvasFromZip } from '../server/projects/archive.ts';
 import { alignSequentialAudioTracks, ffmpegMedia } from '../server/media/ffmpeg.ts';
-import { orderIndexedVoiceovers } from '../server/workflows/editor-shots.ts';
+import { orderIndexedVoiceovers, planVoiceovers, type VoiceoverLine } from '../server/workflows/editor-shots.ts';
 import { createServer } from './fixtures/server.ts';
 import { makeValidPng, makeValidWav } from './fixtures/media.ts';
 
@@ -264,33 +264,25 @@ for (const directScript of [true, false]) {
         { id: 'vid-c', type: 'video', position: { x: 300, y: 0 }, data: { label: 'Clip C', nodeType: 'video', status: 'completed', outputAssets: [vidC] } },
         { id: 'vid-d', type: 'video', position: { x: 400, y: 0 }, data: { label: 'Clip D', nodeType: 'video', status: 'completed', outputAssets: [vidD] } },
         { id: 'aud-st1', type: 'audio', position: { x: 100, y: 200 }, data: { label: 'Standalone 1.05s', nodeType: 'audio', status: 'completed', audioTrackKind: 'voiceover', outputAssets: [st1] } },
-        { id: 'aud-b', type: 'audio', position: { x: 200, y: 200 }, data: { label: 'Voice B', nodeType: 'audio', status: 'completed', audioTrackKind: 'voiceover', outputAssets: [voiceB] } },
+        { id: 'aud-b', type: 'audio', position: { x: boundLast ? 400 : 200, y: 200 }, data: { label: 'Voice B', nodeType: 'audio', status: 'completed', audioTrackKind: 'voiceover', outputAssets: [voiceB] } },
         { id: 'aud-st2', type: 'audio', position: { x: 300, y: 200 }, data: { label: 'Final 1.8s', nodeType: 'audio', status: 'completed', audioTrackKind: 'voiceover', outputAssets: [st2] } },
         { id: 'editor', type: 'editor', position: { x: 600, y: 0 }, data: { label: 'Editor', nodeType: 'editor', status: 'idle', width: 160, height: 90, aspectRatio: '16:9' } },
       ];
-      const audioEdges: CanvasDocument['edges'] = boundLast
-        ? [
-            { id: 'e-st1-ed', source: 'aud-st1', target: 'editor' },
-            { id: 'e-st2-ed', source: 'aud-st2', target: 'editor' },
-            { id: 'e-b-ed', source: 'aud-b', target: 'editor' },
-          ]
-        : [
-            { id: 'e-st1-ed', source: 'aud-st1', target: 'editor' },
-            { id: 'e-b-ed', source: 'aud-b', target: 'editor' },
-            { id: 'e-st2-ed', source: 'aud-st2', target: 'editor' },
-          ];
       const edges: CanvasDocument['edges'] = [
         ...(directScript ? [{ id: 'e-s-ed', source: 'script-1', target: 'editor' }] : []),
         { id: 'e-va-ed', source: 'vid-a', target: 'editor' },
         { id: 'e-vb-ed', source: 'vid-b', target: 'editor' },
         { id: 'e-vc-ed', source: 'vid-c', target: 'editor' },
         { id: 'e-vd-ed', source: 'vid-d', target: 'editor' },
-        ...audioEdges,
+        { id: 'e-st1-ed', source: 'aud-st1', target: 'editor' },
+        { id: 'e-b-ed', source: 'aud-b', target: 'editor' },
+        { id: 'e-st2-ed', source: 'aud-st2', target: 'editor' },
       ];
 
       const updated = await server.store.updateCanvas(project.id, canvas.id, { nodes, edges });
-      const { pcm } = await inspectRenderedMp4(await stitchCanvas(project.id, updated, { nodeId: 'editor' }));
+      const { srt, pcm } = await inspectRenderedMp4(await stitchCanvas(project.id, updated, { nodeId: 'editor' }));
 
+      assert.match(srt, /00:00:01,000 --> .*\r?\nCaption B/, 'caption B must follow the rendered cut, not the stored duration');
       assert.equal(toneAudible(pcm, 0.15, 400), true, 'first standalone (400Hz) must start at 0s');
       assert.equal(toneAudible(pcm, 1.15, 600), true, 'bound B (600Hz) must play on actual clip B after first standalone');
       assert.equal(toneAudible(pcm, 2.1, 800), true, 'final 1.8s recording (800Hz) must start at 2.0s');
@@ -644,4 +636,144 @@ test('#940 regression: 3s Matroska clip with video starting 1s or 2s late keeps 
   }
 });
 
+for (const { clipDur, standaloneDur } of [{ clipDur: 5, standaloneDur: 6.7 }, { clipDur: 8, standaloneDur: 10.7 }]) {
+  for (const boundFirst of [true, false]) {
+    test(`#940 regression: two ${clipDur}s clips keep the canvas order when full-length dialogue and ${standaloneDur}s narration cannot both fit (${boundFirst ? 'bound-first' : 'standalone-first'})`, async t => {
+      const { server, root, seedAsset, stitchCanvas } = await setupRenderFixture(t);
+      const { project, canvas } = await server.store.createProject({ name: `Long Final Clip ${clipDur} ${boundFirst}` });
+      const clipFile = path.join(root, 'long.mp4');
+      await exec('ffmpeg', ['-f', 'lavfi', '-i', `color=c=green:s=160x90:d=${clipDur}:r=24`, '-c:v', 'libx264', '-pix_fmt', 'yuv420p', clipFile]);
+      const clipBytes = await readFile(clipFile);
 
+      const video = async (id: string, x: number): Promise<CanvasNode> => ({
+        id, type: 'video', position: { x, y: 0 },
+        data: { label: id, nodeType: 'video', status: 'completed', outputAssets: [
+          await seedAsset(project.id, project.rootDir, `assets/videos/${id}.mp4`, clipBytes, { kind: 'video', name: `${id}.mp4`, durationSec: clipDur }),
+        ] },
+      });
+      // Recording order follows canvas position, not edge order.
+      const voice = async (id: string, hz: number, durationSec: number, x: number): Promise<CanvasNode> => ({
+        id, type: 'audio', position: { x, y: 200 },
+        data: { label: id, nodeType: 'audio', status: 'completed', audioTrackKind: 'voiceover', outputAssets: [
+          await seedAsset(project.id, project.rootDir, `assets/audio/${id}.wav`, makeToneWav(hz, durationSec), {
+            kind: 'audio', name: `${id}.wav`, durationSec, role: 'voiceover',
+          }),
+        ] },
+      });
+      const inputs: CanvasNode[] = [
+        {
+          id: 'script-1', type: 'script', position: { x: 0, y: 0 },
+          data: {
+            label: 'Bound B Script', nodeType: 'script', status: 'completed',
+            scriptShots: [
+              { id: 'sb', index: 1, title: 'Shot B', scene: 'B', visualPrompt: 'B', durationSec: clipDur, dialogue: 'Caption B', videoNodeId: 'vid-b', audioNodeId: 'aud-b' },
+            ],
+          },
+        },
+        await video('vid-a', 100), await video('vid-b', 200),
+        await voice('aud-b', 600, clipDur, boundFirst ? 100 : 200), await voice('aud-st', 400, standaloneDur, boundFirst ? 200 : 100),
+      ];
+      const updated = await server.store.updateCanvas(project.id, canvas.id, {
+        nodes: [...inputs, { id: 'editor', type: 'editor', position: { x: 400, y: 0 }, data: { label: 'Editor', nodeType: 'editor', status: 'idle', width: 160, height: 90, aspectRatio: '16:9' } }],
+        edges: inputs.map(({ id }) => ({ id: `e-${id}`, source: id, target: 'editor' })),
+      });
+      const { srt, pcm } = await inspectRenderedMp4(await stitchCanvas(project.id, updated, { nodeId: 'editor' }));
+
+      assert.ok(srt.includes(`00:00:0${clipDur},000 -->`), `caption B must start at ${clipDur}s, got:\n${srt}`);
+      if (boundFirst) {
+        assert.equal(toneAudible(pcm, 0.2, 400), false, 'narration that cannot fit must not displace synchronized dialogue');
+        assert.equal(toneAudible(pcm, clipDur + 0.05, 600), true, 'dialogue must start with its caption');
+        assert.equal(toneAudible(pcm, clipDur * 1.5, 600), true, 'dialogue must keep playing through its clip');
+        assert.equal(toneAudible(pcm, clipDur * 2 - 0.2, 600), true, 'dialogue must keep its tail');
+      } else {
+        assert.equal(toneAudible(pcm, 0.1, 400), true, 'narration listed first must start on clip A');
+        assert.equal(toneAudible(pcm, standaloneDur - 0.15, 400), true, 'narration listed first must play in full');
+        assert.equal(toneAudible(pcm, standaloneDur + 0.1, 600), true, 'dialogue must follow it');
+      }
+    });
+  }
+}
+
+/** Reference for the canvas order: one recording at a time, each no earlier than its clip or next free slot. */
+function canvasOrderStarts(lines: VoiceoverLine[], bounds: number[]): Array<[VoiceoverLine, number]> {
+  let free = 0;
+  let slot = 0;
+  return lines.map(line => {
+    const start = Math.max(free, line.clipIndex === undefined ? bounds.slice(0, -1)[slot] ?? free : bounds[line.clipIndex]);
+    free = start + Math.max(500, line.ms);
+    slot = Math.max(slot, line.clipIndex ?? slot) + 1;
+    return [line, start];
+  });
+}
+
+const cutMs = (line: VoiceoverLine, start: number, end: number) => Math.min(line.ms, Math.max(0, start + line.ms - end));
+
+test('#940: a schedule never costs dialogue sync or narration that the canvas order kept, over generated durations and orders', () => {
+  let changed = 0;
+  for (const clips of [[1, 1], [3, 3], [5, 5], [8, 8], [1, 2], [2, 1], [1, 1, 1], [3, 1, 1, 1], [1, 1, 3, 1]]) {
+    const bounds = clips.reduce((cuts, sec) => [...cuts, cuts.at(-1)! + sec * 1000], [0]);
+    const end = bounds.at(-1)!;
+    for (let clipIndex = 0; clipIndex < clips.length; clipIndex++) {
+      for (const share of [0.3, 0.7, 0.95, 1, 1.2]) {
+        for (let narration = 300; narration <= end + 500; narration += 170) {
+          for (const second of [undefined, 400, 1100, 2600]) {
+            const bound: VoiceoverLine = { ms: Math.round(clips[clipIndex] * 1000 * share), clipIndex };
+            const standalone: VoiceoverLine[] = [{ ms: narration }, ...(second ? [{ ms: second }] : [])];
+            for (let at = 0; at <= standalone.length; at++) {
+              const order = standalone.toSpliced(at, 0, bound);
+              const label = JSON.stringify({ clips, order });
+              const before = new Map(canvasOrderStarts(order, bounds));
+              const plan = planVoiceovers(order, bounds);
+              assert.deepEqual(new Set(plan.map(([line]) => line)), new Set(order), label);
+
+              let free = 0;
+              let lost = 0;
+              let lostBefore = 0;
+              for (const [line, start] of plan) {
+                assert.ok(start >= free, `recordings overlap: ${label}`);
+                free = start + line.ms;
+                const cut = cutMs(line, start, end);
+                const cutBefore = cutMs(line, before.get(line)!, end);
+                lost += cut;
+                lostBefore += cutBefore;
+                assert.ok(cut - cutBefore <= Math.min(500, line.ms * 0.35), `a recording lost its tail: ${label}`);
+              }
+              assert.ok(lost <= lostBefore, `more narration lost: ${label}`);
+
+              const start = plan.find(([line]) => line === bound)![1];
+              const delay = start - before.get(bound)!;
+              if (plan.some(([line, at]) => before.get(line) !== at)) changed++;
+              if (delay <= 0) continue;
+              assert.ok(delay <= 500, `dialogue delayed ${delay} ms: ${label}`);
+              assert.ok(delay < lostBefore - lost, `delay saves too little narration: ${label}`);
+              const finish = Math.min(end, start + bound.ms);
+              assert.ok(finish <= bounds[clipIndex + 1], `dialogue left its shot: ${label}`);
+              if (order.some(line => cutMs(line, before.get(line)!, end) > line.ms * 0.6)) continue;
+              const captionEnd = Math.max(bounds[clipIndex] + 800, bounds[clipIndex + 1] - 150);
+              assert.ok(finish <= captionEnd, `dialogue outlasted its caption without rescuing a recording: ${label}`);
+            }
+          }
+        }
+      }
+    }
+  }
+  assert.ok(changed > 1000, `expected the generated range to exercise rescheduling, got ${changed}`);
+});
+
+test('#940: narration slightly longer than the first clip loses no more than the actual overrun, in either order', () => {
+  for (const clip of [1000, 2000, 3000, 5000, 8000]) {
+    for (let dialogue = 300; dialogue <= clip; dialogue += 50) {
+      for (const over of [0, 10, 50, 150, 201, 300, 500]) {
+        const overrun = Math.max(0, over + dialogue - clip);
+        if (overrun > dialogue * 0.35) continue;
+        const bound: VoiceoverLine = { ms: dialogue, clipIndex: 1 };
+        const standalone: VoiceoverLine = { ms: clip + over };
+        for (const order of [[bound, standalone], [standalone, bound]]) {
+          const plan = planVoiceovers(order, [0, clip, 2 * clip]);
+          const lost = plan.reduce((sum, [line, start]) => sum + cutMs(line, start, 2 * clip), 0);
+          assert.equal(lost, overrun, JSON.stringify({ clip, order }));
+        }
+      }
+    }
+  }
+});

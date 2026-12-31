@@ -54,7 +54,7 @@ async function inspectRenderedMp4(filePath: string) {
   return { srt, pcm };
 }
 
-async function setupBundleFixture(t: TestContext) {
+async function setupBundleFixture(t: TestContext, clipDur = 1) {
   const root = await mkdtemp(path.join(os.tmpdir(), 'zip-import-shots-'));
   const server = await createServer({
     projectsDir: path.join(root, 'projects'),
@@ -69,7 +69,7 @@ async function setupBundleFixture(t: TestContext) {
 
   const clipFile = path.join(root, 'clip.mp4');
   await exec('ffmpeg', [
-    '-f', 'lavfi', '-i', 'color=c=blue:s=160x90:d=1:r=24',
+    '-f', 'lavfi', '-i', `color=c=blue:s=160x90:d=${clipDur}:r=24`,
     '-c:v', 'libx264', '-pix_fmt', 'yuv420p', clipFile,
   ]);
   const clipBytes = await readFile(clipFile);
@@ -1343,19 +1343,24 @@ test('#940 regression: imported ZIP with 1s/1s/3s/1s clips restores C caption/vo
   assert.equal(toneAudible(pcm, 5.45, 400), true, '2.9s standalone tail must play through 5.6s without truncation');
 });
 
-for (const { boundDur, standaloneDur } of [
+for (const { clipDur = 1, boundDur, standaloneDur } of [
+  { boundDur: 0.8, standaloneDur: 1 },
   { boundDur: 0.8, standaloneDur: 1.01 },
   { boundDur: 0.8, standaloneDur: 1.15 },
   { boundDur: 1.0, standaloneDur: 1.01 },
   { boundDur: 0.8, standaloneDur: 1.201 },
+  // The canvas order keeps over 500 ms of every recording here, yet cuts most of the narration.
+  { boundDur: 0.4, standaloneDur: 1.01 },
+  { clipDur: 3, boundDur: 2, standaloneDur: 3.01 },
+  { clipDur: 3, boundDur: 2.5, standaloneDur: 3.4 },
 ]) {
   for (const boundFirst of [true, false]) {
-    test(`#940 regression: rendered ZIP export preserves ${standaloneDur}s standalone narration and ${boundDur}s bound B (${boundFirst ? 'bound-first' : 'standalone-first'})`, async t => {
-      const { server, clipBytes, seedAsset, stitchCanvas } = await setupBundleFixture(t);
+    test(`#940 regression: rendered ZIP export preserves ${standaloneDur}s standalone narration and ${boundDur}s bound B on ${clipDur}s clips (${boundFirst ? 'bound-first' : 'standalone-first'})`, async t => {
+      const { server, clipBytes, seedAsset, stitchCanvas } = await setupBundleFixture(t, clipDur);
       const { project: srcProject, canvas: srcCanvas } = await server.store.createProject({ name: 'ZIP Narration Order' });
 
-      const vidA = await seedAsset(srcProject.id, srcProject.rootDir, 'assets/videos/va.mp4', clipBytes, { kind: 'video', name: 'va.mp4', durationSec: 1 });
-      const vidB = await seedAsset(srcProject.id, srcProject.rootDir, 'assets/videos/vb.mp4', clipBytes, { kind: 'video', name: 'vb.mp4', durationSec: 1 });
+      const vidA = await seedAsset(srcProject.id, srcProject.rootDir, 'assets/videos/va.mp4', clipBytes, { kind: 'video', name: 'va.mp4', durationSec: clipDur });
+      const vidB = await seedAsset(srcProject.id, srcProject.rootDir, 'assets/videos/vb.mp4', clipBytes, { kind: 'video', name: 'vb.mp4', durationSec: clipDur });
       const voiceB = await seedAsset(srcProject.id, srcProject.rootDir, 'assets/audio/vb.wav', makeToneWav(800, boundDur), {
         kind: 'audio', name: 'vb.wav', durationSec: boundDur, role: 'voiceover',
       });
@@ -1363,13 +1368,9 @@ for (const { boundDur, standaloneDur } of [
         kind: 'audio', name: 'st.wav', durationSec: standaloneDur, role: 'voiceover',
       });
 
-      const audBound: CanvasNode = { id: 'aud-b', type: 'audio', position: { x: 100, y: 200 }, data: { label: 'Voice B', nodeType: 'audio', status: 'completed', audioTrackKind: 'voiceover', outputAssets: [voiceB] } };
-      const audStandalone: CanvasNode = { id: 'aud-st', type: 'audio', position: { x: 200, y: 200 }, data: { label: 'Standalone', nodeType: 'audio', status: 'completed', audioTrackKind: 'voiceover', outputAssets: [standalone] } };
-      const audioNodes = boundFirst ? [audBound, audStandalone] : [audStandalone, audBound];
-      const audioEdges: CanvasDocument['edges'] = boundFirst
-        ? [{ id: 'e-b-ed', source: 'aud-b', target: 'editor' }, { id: 'e-st-ed', source: 'aud-st', target: 'editor' }]
-        : [{ id: 'e-st-ed', source: 'aud-st', target: 'editor' }, { id: 'e-b-ed', source: 'aud-b', target: 'editor' }];
-
+      // Recording order follows canvas position, not edge order.
+      const audBound: CanvasNode = { id: 'aud-b', type: 'audio', position: { x: boundFirst ? 100 : 200, y: 200 }, data: { label: 'Voice B', nodeType: 'audio', status: 'completed', audioTrackKind: 'voiceover', outputAssets: [voiceB] } };
+      const audStandalone: CanvasNode = { id: 'aud-st', type: 'audio', position: { x: boundFirst ? 200 : 100, y: 200 }, data: { label: 'Standalone', nodeType: 'audio', status: 'completed', audioTrackKind: 'voiceover', outputAssets: [standalone] } };
       const nodes: CanvasNode[] = [
         {
           id: 'script-1',
@@ -1380,20 +1381,22 @@ for (const { boundDur, standaloneDur } of [
             nodeType: 'script',
             status: 'completed',
             scriptShots: [
-              { id: 'sb', index: 1, title: 'Shot B', scene: 'B', visualPrompt: 'B', durationSec: 1, dialogue: 'Caption B', videoNodeId: 'vid-b', audioNodeId: 'aud-b' },
+              { id: 'sb', index: 1, title: 'Shot B', scene: 'B', visualPrompt: 'B', durationSec: clipDur, dialogue: 'Caption B', videoNodeId: 'vid-b', audioNodeId: 'aud-b' },
             ],
           },
         },
         { id: 'vid-a', type: 'video', position: { x: 100, y: 0 }, data: { label: 'Clip A', nodeType: 'video', status: 'completed', outputAssets: [vidA] } },
         { id: 'vid-b', type: 'video', position: { x: 200, y: 0 }, data: { label: 'Clip B', nodeType: 'video', status: 'completed', outputAssets: [vidB] } },
-        ...audioNodes,
+        audBound,
+        audStandalone,
         { id: 'editor', type: 'editor', position: { x: 500, y: 0 }, data: { label: 'Editor', nodeType: 'editor', status: 'idle', width: 160, height: 90, aspectRatio: '16:9' } },
       ];
       const edges: CanvasDocument['edges'] = [
         { id: 'e-s-ed', source: 'script-1', target: 'editor' },
         { id: 'e-va-ed', source: 'vid-a', target: 'editor' },
         { id: 'e-vb-ed', source: 'vid-b', target: 'editor' },
-        ...audioEdges,
+        { id: 'e-b-ed', source: 'aud-b', target: 'editor' },
+        { id: 'e-st-ed', source: 'aud-st', target: 'editor' },
       ];
 
       await server.store.updateCanvas(srcProject.id, srcCanvas.id, { nodes, edges });
@@ -1404,8 +1407,8 @@ for (const { boundDur, standaloneDur } of [
       assert.ok(importedEditor, 'imported canvas must have editor node');
 
       const { srt, pcm } = await inspectRenderedMp4(await stitchCanvas(dstProject.id, imported, { nodeId: importedEditor.id }));
-      const boundAudibleEnd = Math.min(2.0, standaloneDur + boundDur);
-      assert.match(srt, /00:00:01,000 --> .*\r?\nCaption B/);
+      const boundAudibleEnd = Math.min(2 * clipDur, standaloneDur + boundDur);
+      assert.match(srt, new RegExp(`00:00:0${clipDur},000 --> .*\\r?\\nCaption B`));
       assert.equal(toneAudible(pcm, 0.1, 400), true, 'standalone (400Hz) must start on clip A');
       assert.equal(toneAudible(pcm, standaloneDur - 0.12, 400), true, `standalone ${standaloneDur}s tail must survive in full`);
       assert.equal(toneAudible(pcm, standaloneDur + 0.08, 800), true, 'bound B (800Hz) must start inside clip B right after standalone');
@@ -1413,5 +1416,3 @@ for (const { boundDur, standaloneDur } of [
     });
   }
 }
-
-
