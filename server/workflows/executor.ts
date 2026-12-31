@@ -2044,13 +2044,14 @@ export class WorkflowExecutor {
           const { workspaceId, status, actualCostUsd } = order;
           job = this.upsertJob({ ...job, videoTask: { taskId: order.taskId, workspaceId, status, actualCostUsd } });
           const continueAfterFailure = !choice && !!order.taskId && switched && !guarded && !order.compatible;
+          const adaptationPrompt = (p: ProjectMetadata, c: CanvasDocument) => state?.prompt ?? (!pending && !guarded && p.adaptationMeta &&
+            p.tags?.includes('adaptation') && !options.overrides?.model && !options.overrides?.mode && this.providers.reviewVideo ? priorState(c, nodeId)?.prompt : undefined);
           let keepFal = canContinueFal(order, switched, requestedCount);
           if (keepFal) {
             const draftIn = inputs ?? await this.prepareAndValidateNodeInputs(
               latest, canvas, effectiveNode, undefined, controller.signal, options.canAccessProject, options.referenceReviews?.get(nodeId), { trace },
             ).catch(() => undefined);
-            const adaptExtra = state?.prompt ?? (!pending && !guarded && latest.adaptationMeta && latest.tags?.includes('adaptation') &&
-              !options.overrides?.model && !options.overrides?.mode && this.providers.reviewVideo ? priorState(canvas, nodeId)?.prompt : undefined);
+            const adaptExtra = adaptationPrompt(latest, canvas);
             keepFal = Boolean(draftIn && canContinueFal(order, switched, requestedCount,
               adaptExtra ? `${draftIn.combinedPrompt}\n${adaptExtra}` : draftIn.combinedPrompt,
               videoOrderInputKey(latest, canvas, requestedNode, Boolean(editModel)), effectiveNode.data.providerId));
@@ -2068,9 +2069,7 @@ export class WorkflowExecutor {
               ? { project: (latest = await this.store.getProject(project.id)), canvas: result.canvas!, node: result.canvas!.nodes.find(n => n.id === nodeId)! }
               : 'retry' in result && result.detached ? result.retry : undefined;
             if (retryTarget) {
-              const retryExtraPrompt = state?.prompt ?? (continueFal && !pending && !guarded && retryTarget.project.adaptationMeta &&
-                retryTarget.project.tags?.includes('adaptation') && !options.overrides?.model && !options.overrides?.mode && this.providers.reviewVideo
-                ? priorState(retryTarget.canvas, nodeId)?.prompt : undefined);
+              const retryExtraPrompt = continueFal ? adaptationPrompt(retryTarget.project, retryTarget.canvas) : state?.prompt;
               const imageRejected = 'code' in result && result.code === inputImageCode;
               ({ project, canvas, requestedNode, effectiveNode, requiredProviderId, inputs, validationContext,
                 editModel, combinedPrompt, reviewInputs, imageInputs, rejectedImage } = await refreshVideoRetry(
