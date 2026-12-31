@@ -98,7 +98,7 @@ export async function settleFalCompletion(
 }
 
 export function falReplacementChanged(o: VideoOrder, prompt: string, count: number, inputsChanged: boolean): boolean {
-  return Boolean(o.status === 'succeeded' || inputsChanged || o.take.prompt !== prompt || (o.fal && o.fal.total !== count));
+  return Boolean(o.status === 'succeeded' || o.resultUnavailable || inputsChanged || o.take.prompt !== prompt || (o.fal && o.fal.total !== count));
 }
 
 export async function checkFalBatchReplay(

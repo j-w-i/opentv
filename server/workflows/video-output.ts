@@ -2,7 +2,7 @@ import videoErrorCopy from '../../shared/video-error-copy.json' with { type: 'js
 import { inputImageCode } from '../../shared/content-policy.ts';
 import { NodeValidationError } from '../../shared/node-validation.ts';
 import { expiredVideoSubmission } from '../../shared/video-order-inputs.ts';
-import { MediaNodeBusyError, VideoPendingError } from '../providers/errors.ts';
+import { MediaNodeBusyError, ResultUnavailableError, VideoPendingError } from '../providers/errors.ts';
 import type { ProviderGatewayLike } from './executor.ts';
 import type { AssetRef, CanvasDocument, CanvasNode, CanvasNodeData, NodeTake, VideoOrder, WorkflowJob } from '../../shared/types.ts';
 import { emitEvent } from '../events.ts';
@@ -165,6 +165,7 @@ export async function loadVideoResult(store: ProjectStore, projectId: string, or
     failureMessage = message;
     if (message === inputImageCode) order.waitTimedOut = undefined;
     order.status = status;
+    order.resultUnavailable = undefined;
     order.actualCostUsd = cost;
     order.take.costUsd = cost ?? order.take.costUsd;
     await recordVideoOrder(store, projectId, order);
@@ -172,7 +173,13 @@ export async function loadVideoResult(store: ProjectStore, projectId: string, or
       await clearFailedVideoReceipt(await store.getProject(projectId), order);
       failureMessage = videoErrorCopy.videoSubmissionRefused[(await store.creationNames(locale)).locale];
     }
-  }, signal);
+  }, signal).catch(async error => {
+    if (error instanceof ResultUnavailableError && !order.resultUnavailable) {
+      order.resultUnavailable = true;
+      await recordVideoOrder(store, projectId, order);
+    }
+    throw error;
+  });
   const buffers = Array.isArray(recovered) ? recovered : recovered ? [recovered] : undefined;
   return { buffer: buffers?.[0], buffers, failureMessage };
 }

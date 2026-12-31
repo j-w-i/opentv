@@ -1,9 +1,9 @@
 import { visibleVideoOrder } from '../projects/video-order.ts';
 import { randomUUID } from 'node:crypto';
-import { isVideoEditOrder, outstandingVideoOrder, videoOrderInputKey, videoOrderInputsChanged } from '../../shared/video-order-inputs.ts';
+import { isVideoEditOrder, outstandingVideoOrder, replaceableVideoOrder, videoOrderInputKey, videoOrderInputsChanged } from '../../shared/video-order-inputs.ts';
 import type { CanvasDocument, CanvasNode, ProjectMetadata, VideoOrder } from '../../shared/types.ts';
 
-export { isVideoEditOrder, outstandingVideoOrder, videoOrderInputKey, videoOrderInputsChanged };
+export { isVideoEditOrder, outstandingVideoOrder, replaceableVideoOrder, videoOrderInputKey, videoOrderInputsChanged };
 
 // Only the final take can stand for a completed job. Intermediate takes stay
 // in history, but never short-circuit the next full run.

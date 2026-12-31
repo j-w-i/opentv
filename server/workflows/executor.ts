@@ -34,7 +34,7 @@ import { reviewKeyframes, type FrameReview } from '../remake/keyframe-review.ts'
 import { ExecutionReceipt, ExecutionRevision, isGuarded, type ExecutionOptions } from './execution-guard.ts';
 import { clearFailedVideoReceipt, finishInterruptedBatch } from './receipt-protection.ts';
 import { MediaNodeBusyError, MissingProviderCredentialsError, pendingVideoStopsQueue, VideoPendingError } from '../providers/errors.ts';
-import { videoConfirmation, deliveryOrder, editReplacement, isVideoEditOrder, outstandingVideoOrder, recoveringJobId, restoreOnlyVideoOrder, videoOrderInputKey, videoOrderInputsChanged } from './video-orders.ts';
+import { videoConfirmation, deliveryOrder, editReplacement, isVideoEditOrder, outstandingVideoOrder, recoveringJobId, replaceableVideoOrder, restoreOnlyVideoOrder, videoOrderInputKey, videoOrderInputsChanged } from './video-orders.ts';
 import { canContinueFal, checkFalBatchReplay, falOrder, falRecovery, falReplacementChanged, falResumeState, isPartialFal, rememberFalDigests, settleFalCompletion } from './fal-batch.ts';
 import { consumedMediaItems } from './consumed-media.ts';
 import { BranchPreflight, canSkipWork, withoutBlockedBranches } from './blocked-branches.ts';
@@ -1754,7 +1754,7 @@ export class WorkflowExecutor {
   }
 
   private async restoreVideoOrder(project: ProjectMetadata, order: VideoOrder, revision: ExecutionRevision,
-    canAccessProject?: ProjectAccess, signal?: AbortSignal, workflow?: { jobId?: string; continueAfterFailure: boolean; manual: boolean; locale?: string; canContinueFal?: boolean }) {
+    canAccessProject?: ProjectAccess, signal?: AbortSignal, workflow?: { jobId?: string; continueAfterFailure: boolean; manual: boolean; locale?: string }) {
     if (!this.providers.recoverVideo) throw new NodeValidationError('Video recovery unavailable / 暂时无法查询视频订单');
     const { canvasId, nodeId } = order;
     const projectId = project.id;
@@ -1789,11 +1789,12 @@ export class WorkflowExecutor {
     const saved = deliveredVideoTake(canvas, order, this.store.mediaBatches);
     const keepOutput = order.batch || order.fal || (this.store.mediaBatches && order.compatible?.protocol === 'sync-lipsync');
     const take = keepOutput && saved ? { ...saved, outputAssets: order.fal ? (ownAssets ?? saved.outputAssets) : saved.outputAssets?.slice(-1) } : order.take;
-    const partialFal = isPartialFal(order) && workflow?.canContinueFal !== false;
+    // The original operation stays open until the whole batch is delivered. `checkFalBatchReplay` blocks changed inputs.
+    const partialFal = isPartialFal(order);
     const ownerJob = order.jobId ?? order.id;
     await receipt.finishRecovered(ownerJob, partialFal ? undefined : order.completionDigest);
     if (!partialFal && order.fal) await rememberFalDigests(project, order, receipt, ownerJob);
-    await recordVideoOrder(this.store, projectId, { ...order, status: 'saved', take });
+    await recordVideoOrder(this.store, projectId, { ...order, status: 'saved', resultUnavailable: undefined, take });
     return { status: 'saved', canvas };
   }
 
@@ -1866,12 +1867,13 @@ export class WorkflowExecutor {
     const outstanding = targetNode.type === 'video' ? deliveryOrder(project, canvas.id, nodeId, this.store.mediaBatches) : undefined;
     const switched = Boolean(outstanding && !outstanding.batch?.awaitingDelivery &&
       (videoOrderInputsChanged(outstanding, project, canvas, requestedNode) || (this.store.mediaBatches && expiredVideoSubmission(outstanding))));
-    const replace = !guarded && options.confirmedVideoOrderId === outstanding?.id && (outstanding?.status === 'pending' || (Boolean(outstanding?.fal) && outstanding?.status === 'succeeded'));
+    const replace = !guarded && !!outstanding && options.confirmedVideoOrderId === outstanding.id &&
+      (outstanding.status === 'pending' || replaceableVideoOrder(outstanding, switched));
     const lookup = media && options.mediaChoice?.action === 'recover' && outstanding?.taskId;
     const accepted = !lookup && (switched || (replace && Boolean(outstanding?.fal))) && (!isVideoEditOrder(outstanding) || replace) ? undefined : outstanding;
     let { node: effectiveNode, requiredProviderId } = !guarded && isVideoEditOrder(accepted) ? { node: requestedNode, requiredProviderId: undefined } : bindExecutionProvider(requestedNode, options);
     if (!accepted && !pending) requireUpscaleReview(effectiveNode, options);
-    const falInputsChanged = Boolean(outstanding?.fal && (outstanding.status === 'succeeded' || videoOrderInputsChanged({ ...outstanding, waitTimedOut: undefined }, project, canvas, requestedNode)));
+    const falInputsChanged = Boolean(outstanding?.fal && (outstanding.status === 'succeeded' || outstanding.resultUnavailable || videoOrderInputsChanged({ ...outstanding, waitTimedOut: undefined }, project, canvas, requestedNode)));
     const requestedCount = !(replace && (outstanding?.compatible?.protocol !== 'fal-video' || falInputsChanged)) && (effectiveNode.type === 'image' || effectiveNode.type === 'video') ? Math.max(1, Math.min(4, Math.round(effectiveNode.data.batchCount ?? 1))) : 1;
     let succeededCount = 0;
     const startGeneration = () => trace.start({
@@ -2095,10 +2097,9 @@ export class WorkflowExecutor {
         if (outstanding && order?.id !== outstanding.id) {
           throw new NodeValidationError('Video order changed. Check Jobs again. / 视频订单已变化，请重新核对任务队列。');
         }
-        // The user confirmed one new order for changed settings. Once it is accepted, the
-        // original order stays recoverable, but its result never replaces the new one.
-        const supersede = !guarded && options.confirmedVideoOrderId === order?.id &&
-          ((order?.status === 'pending' && switched) || (Boolean(order?.fal) && order?.status === 'succeeded'));
+        // The user confirmed one new order for changed settings or a lost result. Once it is accepted,
+        // the original order stays recoverable, but its result never replaces the new one.
+        const supersede = replace && !!order && options.confirmedVideoOrderId === order.id && replaceableVideoOrder(order, switched);
         if (supersede) { supersededOrder = order; if (order?.fal) replacedFal = order; }
         recheck: if (order && !supersede) {
           recovering = { order, orders: latest.videoOrders };
@@ -2119,7 +2120,7 @@ export class WorkflowExecutor {
               videoOrderInputKey(latest, canvas, requestedNode, Boolean(editModel)), effectiveNode.data.providerId));
           }
           const result = await this.restoreVideoOrder(latest, order, revision, options.canAccessProject, controller.signal,
-            { jobId: preRegisteredOwned ? jobId : undefined, continueAfterFailure, manual: manualMedia, locale: options.locale, canContinueFal: keepFal });
+            { jobId: preRegisteredOwned ? jobId : undefined, continueAfterFailure, manual: manualMedia, locale: options.locale });
           const { taskId } = order;
           if (result.status === 'failed') job = { ...job, videoTask: { taskId, workspaceId, status: 'failed', actualCostUsd: order.actualCostUsd } };
           const continueFal = Boolean(result.status === 'saved' && result.canvas && keepFal);
@@ -2152,7 +2153,7 @@ export class WorkflowExecutor {
             throw new NodeValidationError((!taskId && 'failureMessage' in result && result.failureMessage) || `Cloud task ${taskId} failed. No new order placed. / 云端任务（${taskId}）未成功，未重复下单。`);
           }
           if (!result.canvas) throw new VideoPendingError(taskId, order.waitTimedOut ?? false, switched ? { orderId: order.id, nodeId } : undefined);
-          if (guarded && (!order.batch || order.completionDigest !== receipt.completionDigest)) await receipt.rememberRecovery(jobId);
+          if (guarded && (!(order.batch || isPartialFal(order)) || order.completionDigest !== receipt.completionDigest)) await receipt.rememberRecovery(jobId);
           canvas = result.canvas;
           const node = canvas.nodes.find(n => n.id === nodeId)!;
           job = this.upsertJob({

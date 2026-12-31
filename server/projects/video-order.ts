@@ -76,6 +76,7 @@ export function studioProject(project: ProjectMetadata, mediaBatches: boolean) {
           id, jobId, taskId, workspaceId, canvasId, nodeId, status, waitTimedOut, actualCostUsd, inputKey, supersededBy,
           ...(mediaBatches && !compatible && order.batch?.inputFingerprint && Number.isInteger(order.batch.total) &&
             order.batch.total >= 2 && order.batch.total <= 4 && { multiOutput: true }),
+          ...(order.resultUnavailable && { resultUnavailable: true }),
           take: { modelId: take?.modelId, ...(compatible?.protocol === 'openai-videos' && take?.mode === 'video-to-video' && { mode: take.mode }) },
           compatible: compatible && { providerId: compatible.providerId, protocol: compatible.protocol },
         };

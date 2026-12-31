@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { test, type TestContext } from 'node:test';
@@ -132,14 +132,14 @@ function createMockFalQueue(t: TestContext, handlers: MockFalQueueOptions = {}) 
   return { posts, records, calls };
 }
 
-async function setupFalProject(t: TestContext, batchCount: number, apiKey = 'fal-secret-key') {
+async function setupFalProject(t: TestContext, batchCount: number, apiKey = 'fal-secret-key', mediaBatches = false) {
   const root = await mkdtemp(path.join(tmpdir(), 'opentv-fal-batch-'));
   t.after(() => rm(root, { recursive: true, force: true }));
   const projectsDir = path.join(root, 'projects');
   const configPath = path.join(root, 'config.json');
 
   const createSession = async (overrideKey = apiKey, overrideBaseUrl = baseUrl) => {
-    const store = new ProjectStore(projectsDir);
+    const store = mediaBatches ? new ProjectStore(projectsDir, {}, { OPENTV_MEDIA_BATCHES: '1' }) : new ProjectStore(projectsDir);
     const service = new ProviderService(configPath);
     await service.upsertProvider({
       id: 'fal',
@@ -1133,10 +1133,13 @@ test('interrupted completion between releasing guard and writing key A digest re
   // Simulate storage failure that lost key A's .done file after key B finished the batch.
   const proj = await reopened.store.getProject(projectId);
   const digestA = proj.videoOrders!.find(o => o.fal?.index === 0)!.completionDigest!;
-  await rm(path.join(proj.rootDir, '.opentv-guard', canvasId, nodeId, `${digestA}.done`), { force: true });
+  // Without `force`, this fails if the receipt is not where the test expects it.
+  const doneA = path.join(proj.rootDir, '.opentv', 'executions', `${digestA}.done`);
+  await rm(doneA);
 
   await assert.rejects(reopened.executor.runNode(projectId, canvasId, nodeId, keyA), /already completed/i);
   assert.equal(queue.posts.length, 2, 'replaying key A after missing .done must repair record and issue 0 extra POSTs');
+  assert.equal(await readFile(doneA, 'utf8'), completed.job.id, 'the replay must recreate the missing receipt');
 });
 
 for (const change of ['prompt', 'batchCount'] as const) {
@@ -1163,4 +1166,186 @@ for (const change of ['prompt', 'batchCount'] as const) {
   });
 }
 
+type Unavailable = 'result-410' | 'empty-output' | 'download-410';
 
+// Interrupts one item of a batch after Fal completed it. Its result stays gone until `restore`.
+function unavailableItem(t: TestContext, item: number, failure: Unavailable) {
+  let gone = true;
+  const broken = `fal-req-${item}`;
+  const queue = createMockFalQueue(t, {
+    onResult: record => {
+      if (!gone || record.requestId !== broken) return undefined;
+      if (failure === 'result-410') return new Response('gone', { status: 410 });
+      return failure === 'empty-output' ? Response.json({ videos: [] }) : undefined;
+    },
+    onDownload: url => (gone && failure === 'download-410' && url.endsWith(`/clip-${item}.mp4`)
+      ? new Response('expired', { status: 410 }) : undefined),
+  });
+  return { queue, restore: () => { gone = false; } };
+}
+
+for (const mediaBatches of [false, true]) {
+  for (const failure of ['result-410', 'empty-output', 'download-410'] as const) {
+    for (const [total, item] of [[2, 1], [2, 2], [4, 3]] as const) {
+      test(`interrupted ${total}-video batch with item ${item} unavailable (${failure}, mediaBatches=${mediaBatches}) only pays again once confirmed`, async t => {
+        const { projectId, canvasId, nodeId, session, reopen } = await setupFalProject(t, total, undefined, mediaBatches);
+        const { queue } = unavailableItem(t, item, failure);
+        const operation = { guarded: true, idempotencyKey: `fal-multi-${failure}-${total}-${item}` };
+        await assert.rejects(session.executor.runNode(projectId, canvasId, nodeId, operation));
+        assert.equal(queue.posts.length, item);
+
+        const reopened = await reopen();
+        const orders = async () => (await reopened.store.getProject(projectId)).videoOrders!;
+        const node = async () => (await reopened.store.getCanvas(projectId, canvasId)).nodes.find(n => n.id === nodeId)!;
+        const original = (await orders()).at(-1)!;
+        const paidTakes = ((await node()).data.takeHistory ?? []).map(take => take.id);
+        assert.equal(paidTakes.length, item - 1);
+        assert.equal(original.status, 'succeeded');
+        assert.equal(original.resultUnavailable, true);
+        const visible = clientProject(await reopened.store.getProject(projectId)).videoOrders!.at(-1)!;
+        assert.equal(visible.resultUnavailable, true, 'Studio needs the hint after a refresh');
+
+        // The original key, an ordinary run, a Jobs check and a guarded confirmation never pay again.
+        await assert.rejects(reopened.executor.runNode(projectId, canvasId, nodeId, operation));
+        await assert.rejects(reopened.executor.runNode(projectId, canvasId, nodeId));
+        await assert.rejects(reopened.executor.recoverVideoOrder(projectId, original.id));
+        await assert.rejects(reopened.executor.runNode(projectId, canvasId, nodeId,
+          { guarded: true, confirmedVideoOrderId: original.id }));
+        assert.equal(queue.posts.length, item);
+        assert.equal((await orders()).at(-1)!.supersededBy, undefined);
+
+        const replaced = await reopened.executor.runNode(projectId, canvasId, nodeId, { confirmedVideoOrderId: original.id });
+        assert.equal(replaced.job.status, 'completed');
+        assert.equal(queue.posts.length, item + 1, 'one confirmation pays for one video');
+        assert.equal((await orders()).find(o => o.id === original.id)?.supersededBy, replaced.job.id);
+        assert.deepEqual(replaced.node.data.takeHistory?.slice(0, -1).map(take => take.id), paidTakes, 'earlier paid takes stay available');
+
+        await assert.rejects(reopened.executor.runNode(projectId, canvasId, nodeId, operation), /already completed/i);
+        await assert.rejects(reopened.executor.runNode(projectId, canvasId, nodeId, { confirmedVideoOrderId: original.id }), /Video order changed/);
+        assert.equal(queue.posts.length, item + 1);
+      });
+    }
+
+    test(`second item of a 3-video batch recovers from a refreshed result (${failure}, mediaBatches=${mediaBatches})`, async t => {
+      const { projectId, canvasId, nodeId, session, reopen } = await setupFalProject(t, 3, undefined, mediaBatches);
+      const { queue, restore } = unavailableItem(t, 2, failure);
+      const operation = { guarded: true, idempotencyKey: `fal-multi-refresh-${failure}` };
+      await assert.rejects(session.executor.runNode(projectId, canvasId, nodeId, operation));
+      const reopened = await reopen();
+      await assert.rejects(reopened.executor.runNode(projectId, canvasId, nodeId, operation));
+      assert.equal(queue.posts.length, 2);
+      restore();
+      const recovered = await reopened.executor.runNode(projectId, canvasId, nodeId, operation);
+      assert.equal(recovered.job.status, 'completed');
+      assert.equal(recovered.node.data.outputAssets?.length, 3);
+      assert.equal(queue.posts.length, 3, 'only the missing third video is submitted');
+      const orders = (await reopened.store.getProject(projectId)).videoOrders!;
+      assert.ok(orders.every(o => o.status === 'saved' && !o.resultUnavailable));
+    });
+  }
+}
+
+test('a confirmation cannot replace a completed Fal video whose download only failed temporarily', async t => {
+  const { projectId, canvasId, nodeId, session, reopen } = await setupFalProject(t, 1);
+  let busy = true;
+  const queue = createMockFalQueue(t, {
+    onDownload: () => (busy ? new Response('busy', { status: 503 }) : undefined),
+  });
+  await assert.rejects(session.executor.runNode(projectId, canvasId, nodeId), /503/);
+  const reopened = await reopen();
+  const [order] = (await reopened.store.getProject(projectId)).videoOrders!;
+  assert.equal(order.status, 'succeeded');
+  assert.equal(order.resultUnavailable, undefined);
+  await assert.rejects(reopened.executor.runNode(projectId, canvasId, nodeId, { confirmedVideoOrderId: order.id }), /503/);
+  assert.equal(queue.posts.length, 1);
+  busy = false;
+  const recovered = await reopened.executor.runNode(projectId, canvasId, nodeId, { confirmedVideoOrderId: order.id });
+  assert.equal(recovered.node.data.takeHistory?.[0].id, order.take.id);
+  assert.equal(queue.posts.length, 1);
+});
+
+for (const change of ['none', 'prompt', 'batchCount'] as const) {
+  test(`an accepted Fal order whose status is gone can be replaced once after confirmation (changed: ${change})`, async t => {
+    const { projectId, canvasId, nodeId, session, reopen } = await setupFalProject(t, 2);
+    let mode: 'drop' | 'gone' | 'busy' | 'ok' = 'drop';
+    const queue = createMockFalQueue(t, {
+      onStatus: record => {
+        if (record.requestId !== 'fal-req-1' || mode === 'ok') return undefined;
+        return mode === 'drop' ? 'drop' : new Response(mode, { status: mode === 'gone' ? 410 : 503 });
+      },
+    });
+    await assert.rejects(session.executor.runNode(projectId, canvasId, nodeId), /fetch failed/);
+    const reopened = await reopen();
+    const original = async () => (await reopened.store.getProject(projectId)).videoOrders![0];
+    const { id } = await original();
+    if (change !== 'none') {
+      await reopened.store.updateNode(projectId, canvasId, nodeId, { data: change === 'prompt' ? { prompt: 'edited' } : { batchCount: 3 } });
+    }
+
+    // While Fal may still deliver it, a confirmation for unchanged settings only checks the order.
+    mode = 'busy';
+    await assert.rejects(reopened.executor.runNode(projectId, canvasId, nodeId, { confirmedVideoOrderId: id }), VideoPendingError);
+    assert.equal((await original()).resultUnavailable, undefined);
+    mode = 'gone';
+    await assert.rejects(reopened.executor.runNode(projectId, canvasId, nodeId), /410/);
+    assert.equal((await original()).status, 'pending');
+    assert.equal((await original()).resultUnavailable, true);
+    await assert.rejects(reopened.executor.runNode(projectId, canvasId, nodeId), /410/);
+    assert.equal(queue.posts.length, 1);
+
+    const replaced = await reopened.executor.runNode(projectId, canvasId, nodeId, { confirmedVideoOrderId: id });
+    assert.equal(replaced.job.status, 'completed');
+    assert.equal(queue.posts.length, 2, 'one confirmation pays for one video');
+
+    // The original stays recoverable without replacing the newer video.
+    mode = 'ok';
+    assert.equal((await reopened.executor.recoverVideoOrder(projectId, id)).status, 'saved');
+    const after = (await reopened.store.getCanvas(projectId, canvasId)).nodes.find(n => n.id === nodeId)!;
+    assert.equal(after.data.takeHistory?.length, 2);
+    assert.deepEqual(after.data.outputAssets, replaced.node.data.outputAssets);
+    assert.equal(queue.posts.length, 2);
+  });
+}
+
+test('an order found again by a later status check no longer offers replacement', async t => {
+  const { projectId, canvasId, nodeId, session, reopen } = await setupFalProject(t, 1);
+  const replies: Array<Response | 'drop'> = ['drop', new Response('gone', { status: 404 })];
+  const queue = createMockFalQueue(t, {
+    onStatus: () => replies.shift() ?? Response.json({ status: 'IN_PROGRESS' }),
+  });
+  await assert.rejects(session.executor.runNode(projectId, canvasId, nodeId), /fetch failed/);
+  const reopened = await reopen();
+  const order = async () => (await reopened.store.getProject(projectId)).videoOrders![0];
+  await assert.rejects(reopened.executor.runNode(projectId, canvasId, nodeId), /404/);
+  assert.equal((await order()).resultUnavailable, true);
+  await assert.rejects(reopened.executor.runNode(projectId, canvasId, nodeId), VideoPendingError);
+  assert.equal((await order()).resultUnavailable, undefined);
+  await assert.rejects(reopened.executor.runNode(projectId, canvasId, nodeId, { confirmedVideoOrderId: (await order()).id }), VideoPendingError);
+  assert.equal(queue.posts.length, 1);
+});
+
+for (const key of ['original', 'other'] as const) {
+  test(`editing the prompt before a refreshed download keeps the ${key} guarded batch resumable`, async t => {
+    const { projectId, canvasId, nodeId, session, reopen } = await setupFalProject(t, 2);
+    const { queue, restore } = unavailableItem(t, 1, 'download-410');
+    const operation = { guarded: true, idempotencyKey: 'fal-edit-refresh' };
+    const replay = key === 'original' ? operation : { guarded: true, idempotencyKey: 'fal-edit-refresh-other' };
+    await assert.rejects(session.executor.runNode(projectId, canvasId, nodeId, operation), /410/);
+    restore();
+
+    const reopened = await reopen();
+    await reopened.store.updateNode(projectId, canvasId, nodeId, { data: { prompt: 'edited sunny desert highway' } });
+    const first = await reopened.executor.runNode(projectId, canvasId, nodeId, replay);
+    assert.equal(first.node.data.takeHistory?.length, 1);
+    assert.equal(queue.posts.length, 1);
+    await assert.rejects(reopened.executor.runNode(projectId, canvasId, nodeId, replay), /already completed/i);
+    assert.equal(queue.posts.length, 1, 'the edited prompt never starts another batch under a used key');
+
+    await reopened.store.updateNode(projectId, canvasId, nodeId, { data: { prompt: 'rainy neon alley' } });
+    const resumed = await reopened.executor.runNode(projectId, canvasId, nodeId, operation);
+    assert.equal(resumed.node.data.outputAssets?.length, 2);
+    assert.equal(queue.posts.length, 2, 'matching inputs submit only the missing video');
+    await assert.rejects(reopened.executor.runNode(projectId, canvasId, nodeId, operation), /already completed/i);
+    assert.equal(queue.posts.length, 2);
+  });
+}

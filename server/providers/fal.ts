@@ -1,4 +1,4 @@
-import { knownFailure, VideoRecoveryAccessError } from './errors.ts';
+import { knownFailure, ResultUnavailableError, VideoRecoveryAccessError } from './errors.ts';
 import { hash } from 'node:crypto';
 import timers from 'node:timers/promises';
 import { markRemoteSubmission, UserJobCancellation } from '../job-cancellation.ts';
@@ -166,6 +166,19 @@ const trustedFalUrl = (raw: string | undefined, origin: string) => {
   return u && u.origin === origin && !u.username && !u.password ? u : null;
 };
 
+// Fal answers 4xx for a request or result it no longer has. A key or billing problem says nothing about the video.
+const isGone = (status: number) => status >= 400 && status < 500 && ![408, 425, 429].includes(status);
+
+const falHttpError = (step: string, status: number) =>
+  new (isGone(status) && ![401, 402, 403].includes(status) ? ResultUnavailableError : Error)(`fal ${step} HTTP ${status}`);
+
+// Media links carry no key, so 401 and 403 mean that the link expired.
+async function falDownload<T>(download: Promise<T>) {
+  return download.catch((error: Error & { downloadStatus?: number }) => {
+    throw isGone(error.downloadStatus ?? 0) ? new ResultUnavailableError(error.message, { cause: error }) : error;
+  });
+}
+
 const falGet = (u: URL, key: string, signal: AbortSignal | undefined, redirect?: RequestRedirect) =>
   fetch(u.href, { headers: falHeaders(key), ...(redirect ? { redirect } : {}), signal: requestSignal(signal, 30_000) });
 
@@ -247,7 +260,7 @@ export async function generateFalMedia(opts: {
       const statusRes = await falGet(statusUrl, opts.apiKey, opts.signal);
       if (!statusRes.ok) {
         if (statusRes.status >= 500 || statusRes.status === 429) continue;
-        throw new Error(`fal status poll HTTP ${statusRes.status}`);
+        throw falHttpError('status poll', statusRes.status);
       }
       const statusJson = (await statusRes.json()) as { status?: string; error?: unknown };
       if (statusJson.status === 'COMPLETED') {
@@ -282,10 +295,10 @@ async function fetchFalUrls(
   const res = await falGet(u, key, sig, redir);
   if (!res.ok) {
     await res.body?.cancel().catch(() => {});
-    throw new Error(`fal result fetch HTTP ${res.status}`);
+    throw falHttpError('result fetch', res.status);
   }
   const urls = extractFalOutputs(await res.json(), mod);
-  if (!urls.length) throw new Error('fal completed without media output');
+  if (!urls.length) throw new ResultUnavailableError('fal completed without media output');
   return urls;
 }
 
@@ -299,12 +312,13 @@ export async function generateFalVideoWithReceipts(o: {
   const accountHash = videoChannelHash(o.providerId, 'fal-video', base, o.apiKey);
   const compatible = { providerId: o.providerId, protocol: 'fal-video' as const };
   let acc: { requestId: string; statusUrl: string; responseUrl: string } | undefined;
+  let status: VideoReceipt['status'] = 'pending';
   const emit = (p: Partial<VideoReceipt> & Pick<VideoReceipt, 'taskId' | 'status'>) =>
     o.onReceipt?.({ modelId: o.model, estimatedCostUsd: 0, compatible, accountHash, ...p });
-  const emitAcc = (status: VideoReceipt['status']) => acc && emit({
-    taskId: acc.requestId, status, waitTimedOut: undefined, falUrls: { statusUrl: acc.statusUrl, responseUrl: acc.responseUrl },
+  const emitAcc = (next: VideoReceipt['status'], resultUnavailable?: true) => acc && emit({
+    taskId: acc.requestId, status: status = next, waitTimedOut: undefined, resultUnavailable, falUrls: { statusUrl: acc.statusUrl, responseUrl: acc.responseUrl },
   });
-  const res = await generateFalMedia({
+  const generated = generateFalMedia({
     apiKey: o.apiKey, model: o.model, modality: 'video', prompt: o.prompt, image: o.image,
     extraParams: o.extraParams, baseUrl: o.baseUrl, signal: o.signal,
     beforeSubmit: async () => { await emit({ taskId: '', status: 'pending', waitTimedOut: 'needs_reconciliation' }); },
@@ -313,8 +327,14 @@ export async function generateFalVideoWithReceipts(o: {
     onCompleted: async () => { await emitAcc('succeeded'); },
     onFailed: async () => { await emitAcc('failed'); },
   });
-  const downloaded = await Promise.all(res.urls.map(u => downloadMediaOutput(u, { signal: o.signal })));
-  return { downloaded, requestId: res.requestId };
+  try {
+    const { urls, requestId } = await generated;
+    const downloaded = await Promise.all(urls.map(u => falDownload(downloadMediaOutput(u, { signal: o.signal }))));
+    return { downloaded, requestId };
+  } catch (error) {
+    if (error instanceof ResultUnavailableError) await emitAcc(status, true);
+    throw error;
+  }
 }
 
 export async function recoverFalVideo(
@@ -334,10 +354,13 @@ export async function recoverFalVideo(
     if (!sr.ok) {
       await sr.body?.cancel().catch(() => {});
       if (sr.status >= 500 || sr.status === 429) return undefined;
-      throw new Error(`fal status poll HTTP ${sr.status}`);
+      throw falHttpError('status poll', sr.status);
     }
     const sj = (await sr.json()) as { status?: string; error?: unknown };
-    if (sj.status === 'IN_QUEUE' || sj.status === 'IN_PROGRESS') return undefined;
+    if (sj.status === 'IN_QUEUE' || sj.status === 'IN_PROGRESS') {
+      if (o.resultUnavailable) await update('pending');
+      return undefined;
+    }
     if (sj.status !== 'COMPLETED') throw new Error(`fal returned unexpected status: ${sj.status}`);
     if (sj.error) { await update('failed', undefined, undefined, `fal generation failed: ${JSON.stringify(sj.error)}`); return undefined; }
     await update('succeeded');
@@ -347,7 +370,7 @@ export async function recoverFalVideo(
   const bufs: Buffer[] = [];
   for (const u of urls) {
     sig?.throwIfAborted();
-    bufs.push((await dl(u, { signal: sig })).buffer);
+    bufs.push((await falDownload(dl(u, { signal: sig }))).buffer);
   }
   return bufs.length === 1 ? bufs[0] : bufs;
 }
