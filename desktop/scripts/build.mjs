@@ -13,6 +13,7 @@ import { createHash, createPublicKey } from 'node:crypto';
 import roots from '../config/runtime-config-roots.json' with { type: 'json' };
 import { build } from 'esbuild';
 import { mainBrand } from './main-brand.mjs';
+import { piYaml } from './pi-yaml.mjs';
 import { access, chmod, copyFile, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { vela } from './check-vela.mjs';
@@ -137,7 +138,7 @@ const { metafile } = await build({
   metafile: true,
   // The SDK embeds its own dev and internal CDN origins. Replace only those
   // literals in the dependency, keeping the production public CDN untouched.
-  plugins: [{
+  plugins: [piYaml, {
     name: 'prism-origins',
     setup(builder) {
       const { prism } = JSON.parse(testDefines.__OPENTV_TEST_ENDPOINTS__);
