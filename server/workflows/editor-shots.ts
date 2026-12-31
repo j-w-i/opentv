@@ -91,6 +91,9 @@ export interface VoiceoverLine {
   cues?: Array<[number, number]>;
 }
 
+/** Recording, start, and how much of it plays if other recordings leave no time for all of it. */
+type Placed<T> = [line: T, start: number, plays?: number];
+
 interface VoiceoverPlan<T> {
   lines: Map<T, { start: number; late: number; lost: number; off: number }>;
   unheard: number;
@@ -193,7 +196,8 @@ function playInOrder<T extends VoiceoverLine>(order: T[], bounds: number[], pack
  * - It never loses more narration in total, and never leaves more recordings mostly (over 60%) unheard.
  * - Bound dialogue is delayed only if it still finishes within its clip and caption, and either everything is
  *   then heard with its caption or it saves more narration than the delay itself. The delay is at most
- *   500 ms, unless everything then fits or a recording is rescued.
+ *   500 ms, unless everything then fits or a recording is rescued. If the canvas order plays dialogue after
+ *   that of a later clip, the time by which it comes closer to its own clip counts as saved, too.
  * - Only to rescue a recording that is otherwise mostly unheard may dialogue run past its automatic caption,
  *   up to the end of its clip, or any recording give up its tail: at most 35% of it and 500 ms.
  * - Dialogue with manually timed captions never matches them less than before, neither early nor late.
@@ -201,25 +205,31 @@ function playInOrder<T extends VoiceoverLine>(order: T[], bounds: number[], pack
  */
 function mayReplace<T extends VoiceoverLine>(next: VoiceoverPlan<T>, base: VoiceoverPlan<T>, bounds: number[], fixed?: Map<T, number>): boolean {
   const rescues = next.unheard < base.unheard;
+  const clips = [...base.lines.keys()].flatMap(({ clipIndex }) => clipIndex ?? []);
+  const sorted = clips.every((clip, i) => !i || clip >= clips[i - 1]);
   let delay = 0;
+  let saved = base.lost - next.lost;
   for (const [line, { start, late, lost, off }] of next.lines) {
     const was = base.lines.get(line)!;
     if (lost - was.lost > (rescues ? Math.min(500, line.ms * 0.35) : 0)) return false;
     if (off > was.off || start !== (fixed?.get(line) ?? start)) return false;
-    if (late <= was.late) continue;
+    if (late <= was.late) {
+      if (!sorted) saved += was.late - late;
+      continue;
+    }
     delay += late - was.late;
     const latest = rescues && !line.cues ? bounds[line.clipIndex! + 1] : captionEnd(line, bounds);
     if (start + line.ms - lost > latest || (late - was.late > 500 && next.lost > 50 && !rescues)) return false;
   }
   return next.unheard <= base.unheard && next.lost <= base.lost &&
-    (!delay || (next.whole && !base.whole) || delay < base.lost - next.lost);
+    (!delay || (next.whole && !base.whole) || delay < saved);
 }
 
 const SEARCH_WORK = 100_000;
 
 /**
- * Start of each recording, in playing order. `lines` is the canvas order with bound lines sorted by clip;
- * it stays unless another way to interleave standalone narration is worth it under `mayReplace`.
+ * Start of each recording, in playing order. `lines` is the canvas order. It stays unless `mayReplace` allows
+ * a better way to interleave standalone narration with the dialogue, which is then sorted by clip.
  */
 export function planVoiceovers<T extends VoiceoverLine>(lines: T[], bounds: number[]): Array<[T, number]> {
   const { lines: played } = playInOrder(lines, bounds, false);
@@ -230,19 +240,47 @@ export function planVoiceovers<T extends VoiceoverLine>(lines: T[], bounds: numb
   return searchPlan([...source.keys()], bounds).map(([line, start]) => [source.get(line)!, start]);
 }
 
+/** Moves narration that is still cut into the longest unused time, as far as it fits there. Dialogue waits for its clip. */
+function fillGaps<T extends VoiceoverLine>(plan: Array<Placed<T>>, bounds: number[]): Array<Placed<T>> {
+  const end = bounds.at(-1)!;
+  const placed = plan.map(([line, start]): [T, number, number] => [line, start, Math.min(line.ms, Math.max(0, end - start))]);
+  for (let changed = true; changed;) {
+    changed = false;
+    for (const entry of placed) {
+      const [line, , plays] = entry;
+      if (line.ms - plays <= 50) continue;
+      let free = line.clipIndex === undefined ? 0 : bounds[line.clipIndex];
+      let best: [number, number] = [0, 0];
+      const others = placed.filter(other => other !== entry && other[2] > 0).sort((a, b) => a[1] - b[1]);
+      for (const [start, stop] of [...others.map(([, from, ms]) => [from, from + ms]), [end, end]]) {
+        if (start - free > best[1]) best = [free, start - free];
+        free = Math.max(free, stop);
+      }
+      const fits = Math.min(line.ms, best[1]);
+      if (fits - plays <= 50 || fits < Math.min(500, line.ms - 50)) continue;
+      entry.splice(1, 2, best[0], fits);
+      changed = true;
+    }
+  }
+  return placed.map(([line, start, plays]) => plays < Math.min(line.ms, end - start) ? [line, start, plays] : [line, start]);
+}
+
 /**
  * Schedule for subtitles that replace the captions. They are timed for the order of `lines` and do not say which
  * recording they belong to. So everything stays where that order puts it, except for recordings that it cuts:
  * these fill unused time. Narration that is heard in full moves only if that saves more, and dialogue never does.
  */
-export function planReplacedCaptions<T extends VoiceoverLine>(lines: T[], bounds: number[]): Array<[T, number]> | undefined {
+export function planReplacedCaptions<T extends VoiceoverLine>(lines: T[], bounds: number[]): Array<Placed<T>> | undefined {
   const current = playInOrder(lines, bounds, false);
   if (current.lost <= 50) return undefined;
   const heard = [...current.lines].filter(([, { lost }]) => !lost).map(([line, { start }]): [T, number] => [line, start]);
-  const lost = (plan: Array<[T, number]>) => plan.reduce((sum, [{ ms }, start]) => sum + Math.min(ms, Math.max(0, start + ms - bounds.at(-1)!)), 0);
-  const kept = searchPlan(lines, bounds, new Map(heard));
-  const moved = lost(kept) > 50 ? searchPlan(lines, bounds, new Map(heard.filter(([line]) => line.clipIndex !== undefined))) : kept;
-  return lost(kept) - lost(moved) > 50 ? moved : kept;
+  const search = (fixed: Array<[T, number]>) => {
+    const plan = fillGaps(searchPlan(lines, bounds, new Map(fixed)), bounds);
+    return { plan, lost: plan.reduce((sum, [{ ms }, start, plays = bounds.at(-1)! - start]) => sum + ms - Math.min(ms, Math.max(0, plays)), 0) };
+  };
+  const kept = search(heard);
+  const moved = kept.lost > 50 ? search(heard.filter(([line]) => line.clipIndex !== undefined)) : kept;
+  return kept.lost - moved.lost > 50 ? moved.plan : kept.plan;
 }
 
 function searchPlan<T extends VoiceoverLine>(base: T[], bounds: number[], fixed?: Map<T, number>): Array<[T, number]> {
@@ -263,10 +301,11 @@ function searchPlan<T extends VoiceoverLine>(base: T[], bounds: number[], fixed?
 
   const standalone = base.filter(line => line.clipIndex === undefined);
   const bound = base.filter(line => line.clipIndex !== undefined);
-  // Dialogue that is cut has no place to keep, so it can go back to its clip.
   const placeOf = (line: T) => fixed?.get(line) ?? bounds[line.clipIndex!];
-  if (fixed) bound.sort((a, b) => placeOf(a) - placeOf(b));
+  bound.sort((a, b) => placeOf(a) - placeOf(b));
   let best = improve(current, base);
+  const byClip = bound.values();
+  best = improve(best, base.map(line => line.clipIndex === undefined ? line : byClip.next().value!));
   // Start from narration that fills the time before each dialogue, in case the search below ends early.
   const waiting = [...standalone];
   let free = 0;
@@ -330,23 +369,24 @@ function manualCues(shot: EditorShot | undefined, clipMs: number): Array<[number
     .filter(([from, to]) => to > from).sort(([a], [b]) => a - b);
 }
 
-/** Order for which replacement subtitles are timed: dialogue sorted by clip, or everything as on the canvas. */
-export type ReplacedCaptions = 'by-clip' | 'as-connected';
-
-/** Fixes every voiceover start before alignment where the export does not play the canvas order as it is. */
+/**
+ * Fixes every voiceover start before alignment where the export does not play the canvas order as it is.
+ * `shots` is `null` if other subtitles replace their captions. The storyboard route plays dialogue `byClip`.
+ */
 export async function orderIndexedVoiceovers<
-  T extends { path: string; role?: string; clipIndex?: number; startSec?: number },
->(tracks: T[], clips: StitchClipInput[], signal?: AbortSignal, keepClipAudio = true, captions: EditorShot[] | ReplacedCaptions = []): Promise<T[]> {
+  T extends { path: string; role?: string; clipIndex?: number; startSec?: number; durationSec?: number },
+>(
+  tracks: T[], clips: StitchClipInput[], signal?: AbortSignal, keepClipAudio = true, shots: EditorShot[] | null = [], byClip = true,
+): Promise<T[]> {
   const pending = tracks.filter(track => track.role === 'voiceover' && track.startSec === undefined);
   const bound = pending.filter(track => track.clipIndex !== undefined);
   if (pending.length < 2 || !bound.length) return tracks;
 
-  if (captions !== 'as-connected') bound.sort((a, b) => a.clipIndex! - b.clipIndex!);
+  if (byClip) bound.sort((a, b) => a.clipIndex! - b.clipIndex!);
   let planned = pending.map(track => track.clipIndex === undefined ? track : bound.shift()!);
   // Without a measured timeline, keep the canvas order and let alignment place it.
   const bounds = await clipBounds(clips, file => probeMedia(file, signal), keepClipAudio, true, signal);
   if (bounds) {
-    const shots = typeof captions === 'string' ? [] : captions;
     const cuts = bounds.map(sec => Math.round(sec * 1000));
     const lines: Array<VoiceoverLine & { track: T }> = [];
     for (const track of planned) {
@@ -354,16 +394,18 @@ export async function orderIndexedVoiceovers<
       // fail-open: like alignment, assume 3 s for a recording that cannot be measured
       const probe = await probeMedia(track.path, signal).catch(() => undefined);
       const { clipIndex } = track;
-      const cues = clipIndex === undefined ? [] : manualCues(shots[clipIndex], cuts[clipIndex + 1] - cuts[clipIndex]);
+      const cues = clipIndex === undefined ? [] : manualCues(shots?.[clipIndex], cuts[clipIndex + 1] - cuts[clipIndex]);
       lines.push({
         track, clipIndex, ms: Math.round((probe?.durationSec || 3) * 1000),
         ...(cues.length ? { cues } : {}),
       });
     }
     signal?.throwIfAborted();
-    const plan = typeof captions === 'string' ? planReplacedCaptions(lines, cuts) : planVoiceovers(lines, cuts);
-    planned = plan?.map(([{ track, ms }, start]) => (
-      { ...track, startSec: start / 1000, scheduledEndSec: (start + Math.max(500, ms)) / 1000 })) ?? planned;
+    const plan: Array<Placed<typeof lines[number]>> | undefined = shots ? planVoiceovers(lines, cuts) : planReplacedCaptions(lines, cuts);
+    planned = plan?.map(([{ track, ms }, start, plays]) => ({
+      ...track, startSec: start / 1000, scheduledEndSec: (start + (plays ?? Math.max(500, ms))) / 1000,
+      ...(plays === undefined ? {} : { durationSec: plays / 1000 }),
+    })) ?? planned;
   }
   return tracks.map(track => pending.includes(track) ? planned.shift()! : track);
 }

@@ -45,6 +45,8 @@ interface ExportCase {
   starts: Record<string, number>;
   /** Starts on the storyboard route, where it sorts the dialogue by clip and the editor does not. */
   storyboard?: Record<string, number>;
+  /** Seconds of a recording that play if there is no time for all of it. */
+  plays?: Record<string, number>;
   /** Manually timed captions of B, in seconds from the start of its clip. */
   captions?: Array<[number, number]>;
   /** Manually timed caption of another speaker in the clip of B. */
@@ -83,16 +85,23 @@ const cases: ExportCase[] = [
   // With replacement subtitles, narration that would be cut fills the time before the dialogue.
   { clips: [1, 1], voices: [['B', 1], ['Z', 1]], starts: { Z: 0, B: 1 }, replacement: [1, 2] },
   { clips: [2, 3], voices: [['B', 1.5], ['Z', 1.9], ['Y', 1.4]], starts: { Z: 0, B: 2, Y: 3.5 }, replacement: [2, 3.5] },
+  // Narration that is too long for that time gives up its tail, and the dialogue stays in sync.
+  { clips: [1, 1], voices: [['B', 1], ['Z', 1.01]], starts: { Z: 0, B: 1 }, plays: { Z: 1 }, replacement: [1, 2] },
+  { clips: [2, 2], voices: [['B', 2], ['Z', 2.01]], starts: { Z: 0, B: 2 }, plays: { Z: 2 }, replacement: [2, 4] },
+  { clips: [2, 2], voices: [['Z', 0.8], ['B', 2], ['Y', 3]], starts: { Z: 0, Y: 0.8, B: 2 }, plays: { Y: 1.2 }, replacement: [2, 4] },
   // Narration that is heard in full stays where the replacement subtitles were timed for it.
   { clips: [2, 3], voices: [['B', 1.5], ['Y', 1.4], ['Z', 1.9]], starts: { Z: 0, B: 2, Y: 3.5 }, replacement: [2, 3.5] },
   // The editor plays its recordings in the order of the canvas, although O belongs to an earlier clip than B.
   { clips: [3, 3], voices: [['B', 1], ['Z', 1], ['O', 0.8]], starts: { B: 3, Z: 4, O: 5 }, storyboard: { O: 0, Z: 3, B: 4 }, replacement: [3, 4] },
+  // There, B plays in its own caption. Moving O to its clip must not put B in the caption of the other speaker.
+  { clips: [3, 3], voices: [['B', 0.8], ['Z', 1], ['O', 0.8]], starts: { O: 0, B: 3, Z: 3.8 }, storyboard: { O: 0, Z: 3, B: 4 }, captions: [[0, 0.8]], other: [1, 2] },
+  { clips: [3, 3], voices: [['B', 0.8], ['Z', 2], ['O', 0.8]], starts: { O: 0, B: 3, Z: 3.8 }, storyboard: { O: 0, Z: 3, B: 5 }, captions: [[0, 0.8]], other: [2, 3] },
 ];
 
-for (const { clips, voices, starts, storyboard, captions, other, replacement } of cases) {
+for (const { clips, voices, starts, storyboard, plays, captions, other, replacement } of cases) {
   const total = clips.reduce((sum, sec) => sum + sec, 0);
   const last = clips.length - 1;
-  test(`#940: ZIP export of ${clips.join('s+')}s clips plays ${voices.map(([id, sec]) => `${id} ${sec}s`).join(', ')} ${captions ? `with captions at ${captions.map(cue => cue.join('–')).join(', ')} s${other ? ` after another speaker's at ${other.join('–')} s` : ''}` : replacement ? 'with replacement subtitles' : 'in full'}`, async t => {
+  test(`#940: ZIP export of ${clips.join('s+')}s clips plays ${voices.map(([id, sec]) => `${id} ${sec}s`).join(', ')} ${captions ? `with captions at ${captions.map(cue => cue.join('–')).join(', ')} s${other ? ` and another speaker's at ${other.join('–')} s` : ''}` : replacement ? 'with replacement subtitles' : 'in full'}`, async t => {
     const root = await mkdtemp(path.join(os.tmpdir(), 'editor-voice-order-'));
     const server = await createServer({
       projectsDir: path.join(root, 'projects'),
@@ -178,7 +187,8 @@ for (const { clips, voices, starts, storyboard, captions, other, replacement } o
         assert.match(srt, new RegExp(`${time(from)} --> ${time(to)}\\r?\\nCaption B`), route);
       }
       const expected = route === 'storyboard' ? storyboard ?? starts : starts;
-      for (const [id, sec] of voices) {
+      for (const [id, full] of voices) {
+        const sec = plays?.[id] ?? full;
         for (const at of [0.05, sec / 2, sec - 0.15].filter(at => expected[id] + at + 0.1 < total)) {
           const others = Object.keys(expected).filter(other => other !== id && toneAudible(pcm, expected[id] + at, HZ[other]));
           assert.ok(toneAudible(pcm, expected[id] + at, HZ[id]), `${route}: ${id} must be audible ${at.toFixed(2)} s after its start at ${expected[id]} s`);
@@ -323,7 +333,7 @@ test('#940: dialogue that fits its manually timed caption never moves to that of
   for (const cues of [[[0, 1000], [2000, 3000]], [[1000, 2000], [2000, 3000]], [[0, 1200], [1200, 2200], [2600, 3600]]] as Array<Array<[number, number]>>) {
     for (const dialogue of [500, 700, 1000]) for (let first = 500; first <= 3500; first += 250) for (let second = 500; second <= 3500; second += 250) {
       const bound: VoiceoverLine = { ms: dialogue, clipIndex: 1, cues };
-      for (const order of [[{ ms: first }, { ms: second }, bound], [{ ms: first + second }, bound], [{ ms: first }, bound, { ms: second }]] as VoiceoverLine[][]) {
+      for (const order of [[{ ms: first }, { ms: second }, bound], [{ ms: first + second }, bound], [{ ms: first }, bound, { ms: second }], [bound, { ms: first }, { ms: second, clipIndex: 0 }]] as VoiceoverLine[][]) {
         const before = canvasStarts(order, bounds)[order.indexOf(bound)] - bounds[1];
         const own = cues.find(([from, to]) => from <= before && before + dialogue <= to);
         if (!own) continue;
@@ -352,8 +362,12 @@ test('#940: with replacement subtitles only cut recordings move, and they fill t
           assert.equal(plan, undefined, label);
           continue;
         }
-        const planned = new Map(plan ?? order.map((line, i) => [line, starts[i]]));
+        const planned = new Map(order.map((line, i) => [line, plan?.find(([placed]) => placed === line)![1] ?? starts[i]]));
         if (starts[0] + dialogue <= end) assert.equal(planned.get(bound), starts[0], label);
+        for (const [line, start, plays = line.ms] of plan ?? []) {
+          const next = plan!.map(([, at]) => at).filter(at => at > start).sort((a, b) => a - b)[0] ?? end;
+          assert.ok(next === end || start + plays <= next, `recordings overlap: ${label}`);
+        }
         if (cut.length > 1 || cut[0] === bound || cut[0].ms > bounds[clipIndex]) continue;
         filled++;
         assert.ok(planned.get(cut[0])! + cut[0].ms <= bounds[clipIndex], label);
