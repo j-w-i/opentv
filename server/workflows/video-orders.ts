@@ -50,4 +50,6 @@ export function videoConfirmation(latest: ProjectMetadata, canvas: CanvasDocumen
   if (last?.waitTimedOut && !last.supersededBy && !failedBefore && (guarded || confirmation !== last.id)) {
     return last;
   }
+  // A Fal order that has its video by now, or can still deliver it, is not replaced.
+  if (confirmation && last?.fal && !supersede) return 'changed';
 }

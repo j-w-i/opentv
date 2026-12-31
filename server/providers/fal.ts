@@ -124,6 +124,8 @@ function extractFalOutputs(result: any, modality: ModelModality): string[] {
           ? [(item as { url: string }).url]
           : [],
     )
+    .map(url => url.trim())
+    .filter(Boolean)
     .slice(0, 8);
 }
 

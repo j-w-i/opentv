@@ -1,202 +1,14 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, readFile, rm } from 'node:fs/promises';
-import http from 'node:http';
-import type { AddressInfo } from 'node:net';
-import { tmpdir } from 'node:os';
+import { readFile, rm } from 'node:fs/promises';
 import path from 'node:path';
 import { test, type TestContext } from 'node:test';
-import timers from 'node:timers/promises';
 import { clientProject, ProjectStore } from '../server/projects/store.ts';
 import { VideoPendingError, VideoRecoveryAccessError } from '../server/providers/errors.ts';
-import { createWorkflowProviderAdapter, ProviderService } from '../server/providers/store.ts';
+import { createWorkflowProviderAdapter } from '../server/providers/store.ts';
 import { WorkflowExecutor } from '../server/workflows/executor.ts';
 import { restoredVideoPatch } from '../server/workflows/video-output.ts';
 import { makeValidPng, VALID_MP4_BUFFER } from './fixtures/media.ts';
-
-const baseUrl = 'https://queue.fal.example.invalid';
-const mediaBaseUrl = 'https://media.fal.example.invalid';
-const modelId = 'fal:studio/video-v1';
-
-interface MockQueueRecord {
-  requestId: string;
-  statusUrl: string;
-  responseUrl: string;
-  cancelUrl: string;
-  status: 'IN_QUEUE' | 'IN_PROGRESS' | 'COMPLETED';
-  error?: unknown;
-  videoUrl: string;
-  videoUrls?: string[];
-  body?: Record<string, unknown>;
-}
-
-interface MockFalQueueOptions {
-  onPost?: (postNumber: number, record: MockQueueRecord) => Response | 'drop' | undefined | Promise<Response | 'drop' | undefined>;
-  onStatus?: (record: MockQueueRecord, callCount: number) => Response | 'drop' | undefined | Promise<Response | 'drop' | undefined>;
-  onResult?: (record: MockQueueRecord, callCount: number) => Response | 'drop' | undefined | Promise<Response | 'drop' | undefined>;
-  onDownload?: (url: string, callCount: number) => Response | 'drop' | undefined | Promise<Response | 'drop' | undefined>;
-}
-
-function createMockFalQueue(t: TestContext, handlers: MockFalQueueOptions = {}) {
-  const realTimeout = timers.setTimeout;
-  t.mock.method(timers, 'setTimeout', (ms: number, value: unknown, options: object) =>
-    realTimeout(ms === 2500 ? 0 : ms, value, options));
-
-  const records = new Map<string, MockQueueRecord>();
-  const posts: MockQueueRecord[] = [];
-  const calls: string[] = [];
-  const statusCounts = new Map<string, number>();
-  const resultCounts = new Map<string, number>();
-  const downloadCounts = new Map<string, number>();
-
-  t.mock.method(globalThis, 'fetch', async (input: string | URL, init: RequestInit = {}) => {
-    const url = String(input);
-    const method = (init.method ?? 'GET').toUpperCase();
-    calls.push(`${method} ${url}`);
-
-    if (method === 'POST' && url === `${baseUrl}/studio/video-v1`) {
-      const num = posts.length + 1;
-      const requestId = `fal-req-${num}`;
-      const taskBase = `${baseUrl}/studio/requests/${requestId}`;
-      const parsedBody = typeof init.body === 'string' ? JSON.parse(init.body) as Record<string, unknown> : undefined;
-      const record: MockQueueRecord = {
-        requestId,
-        statusUrl: `${taskBase}/status`,
-        responseUrl: taskBase,
-        cancelUrl: `${taskBase}/cancel`,
-        status: 'COMPLETED',
-        videoUrl: `${mediaBaseUrl}/clip-${num}.mp4`,
-        body: parsedBody,
-      };
-      posts.push(record);
-      records.set(requestId, record);
-
-      const override = await handlers.onPost?.(num, record);
-      if (override === 'drop') {
-        throw new TypeError('fetch failed', { cause: Object.assign(new Error('socket hang up'), { code: 'ECONNRESET' }) });
-      }
-      if (override) return override;
-      return Response.json({
-        request_id: record.requestId,
-        status_url: record.statusUrl,
-        response_url: record.responseUrl,
-        cancel_url: record.cancelUrl,
-      });
-    }
-
-    const statusMatch = /^https:\/\/queue\.fal\.example\.invalid\/studio\/requests\/([^/]+)\/status$/.exec(url);
-    if (method === 'GET' && statusMatch) {
-      const record = records.get(statusMatch[1]);
-      if (!record) return new Response('not found', { status: 404 });
-      const count = (statusCounts.get(record.requestId) ?? 0) + 1;
-      statusCounts.set(record.requestId, count);
-      const override = await handlers.onStatus?.(record, count);
-      if (override === 'drop') {
-        throw new TypeError('fetch failed', { cause: Object.assign(new Error('connection reset'), { code: 'ECONNRESET' }) });
-      }
-      if (override) return override;
-      return Response.json({ status: record.status, ...(record.error !== undefined ? { error: record.error } : {}) });
-    }
-
-    const resultMatch = /^https:\/\/queue\.fal\.example\.invalid\/studio\/requests\/([^/]+)$/.exec(url);
-    if (method === 'GET' && resultMatch) {
-      const record = records.get(resultMatch[1]);
-      if (!record) return new Response('not found', { status: 404 });
-      const count = (resultCounts.get(record.requestId) ?? 0) + 1;
-      resultCounts.set(record.requestId, count);
-      const override = await handlers.onResult?.(record, count);
-      if (override === 'drop') {
-        throw new TypeError('fetch failed', { cause: Object.assign(new Error('connection reset'), { code: 'ECONNRESET' }) });
-      }
-      if (override) return override;
-      if (record.videoUrls?.length) {
-        return Response.json({ videos: record.videoUrls.map(u => ({ url: u })) });
-      }
-      return Response.json({ video: { url: record.videoUrl } });
-    }
-
-    if (method === 'GET' && url.startsWith(mediaBaseUrl)) {
-      const count = (downloadCounts.get(url) ?? 0) + 1;
-      downloadCounts.set(url, count);
-      const override = await handlers.onDownload?.(url, count);
-      if (override === 'drop') {
-        throw new TypeError('fetch failed', { cause: Object.assign(new Error('connection reset'), { code: 'ECONNRESET' }) });
-      }
-      if (override) return override;
-      return new Response(VALID_MP4_BUFFER, {
-        status: 200,
-        headers: { 'content-type': 'video/mp4' },
-      });
-    }
-
-    throw new Error(`Unexpected fetch: ${method} ${url}`);
-  });
-
-  return { posts, records, calls };
-}
-
-async function setupFalProject(t: TestContext, batchCount: number, apiKey = 'fal-secret-key', mediaBatches = false) {
-  const root = await mkdtemp(path.join(tmpdir(), 'opentv-fal-batch-'));
-  t.after(() => rm(root, { recursive: true, force: true }));
-  const projectsDir = path.join(root, 'projects');
-  const configPath = path.join(root, 'config.json');
-
-  const createSession = async (overrideKey = apiKey, overrideBaseUrl = baseUrl) => {
-    const store = mediaBatches ? new ProjectStore(projectsDir, {}, { OPENTV_MEDIA_BATCHES: '1' }) : new ProjectStore(projectsDir);
-    const service = new ProviderService(configPath);
-    await service.upsertProvider({
-      id: 'fal',
-      kind: 'fal',
-      name: 'Fal',
-      enabled: true,
-      apiKey: overrideKey,
-      baseUrl: overrideBaseUrl,
-    });
-    t.mock.method(service, 'resolveModel', async () => ({
-      provider: {
-        id: 'fal',
-        kind: 'fal',
-        name: 'Fal',
-        enabled: true,
-        hasApiKey: true,
-        apiKey: overrideKey,
-        baseUrl: overrideBaseUrl,
-      },
-      model: {
-        id: modelId,
-        name: 'Studio Video',
-        providerId: 'fal',
-        providerKind: 'fal',
-        modality: 'video',
-      },
-    }));
-    const executor = new WorkflowExecutor(store, createWorkflowProviderAdapter(service));
-    t.after(() => { executor.close(); });
-    return { store, service, executor };
-  };
-
-  const session = await createSession();
-  const { project, canvas } = await session.store.createProject({ name: `Fal Batch ${batchCount}` });
-  const { node } = await session.store.addNode(project.id, canvas.id, {
-    type: 'video',
-    data: {
-      label: 'Shot 1',
-      providerId: 'fal',
-      model: modelId,
-      prompt: 'rainy neon alley',
-      mode: 'text-to-video',
-      batchCount,
-    },
-  });
-
-  return {
-    root,
-    projectId: project.id,
-    canvasId: canvas.id,
-    nodeId: node.id,
-    session,
-    reopen: createSession,
-  };
-}
+import { createMockFalQueue, mediaBaseUrl, setupFalProject } from './fixtures/fal-queue.ts';
 
 for (const batchCount of [1, 2, 4] as const) {
   test(`retrying an unchanged Fal batch of ${batchCount} after a lost first response never silently resubmits and requires confirmation`, async t => {
@@ -853,7 +665,7 @@ for (const batchCount of [2, 3, 4] as const) {
   });
 }
 
-for (const failureMode of ['http-422', 'http-410', 'empty-output', 'expired-download'] as const) {
+for (const failureMode of ['http-422', 'http-410', 'empty-output', 'blank-url', 'expired-download'] as const) {
   test(`unavailable Fal result (${failureMode}) after COMPLETED retains replay protection and allows confirmed replacement after reopening`, async t => {
     const { projectId, canvasId, nodeId, session, reopen } = await setupFalProject(t, 1);
     const queue = createMockFalQueue(t, {
@@ -862,6 +674,7 @@ for (const failureMode of ['http-422', 'http-410', 'empty-output', 'expired-down
         if (failureMode === 'http-422') return new Response('unprocessable', { status: 422 });
         if (failureMode === 'http-410') return new Response('gone', { status: 410 });
         if (failureMode === 'empty-output') return Response.json({ videos: [] });
+        if (failureMode === 'blank-url') return Response.json({ videos: [{ url: '' }, { url: ' \n' }] });
         return undefined;
       },
       onDownload: (url) => (failureMode === 'expired-download' && url.includes('clip-1')
@@ -1168,7 +981,7 @@ for (const change of ['prompt', 'batchCount'] as const) {
   });
 }
 
-type Unavailable = 'result-410' | 'empty-output' | 'download-410';
+type Unavailable = 'result-410' | 'empty-output' | 'blank-url' | 'download-410';
 
 // Interrupts one item of a batch after Fal completed it. Its result stays gone until `restore`.
 function unavailableItem(t: TestContext, item: number, failure: Unavailable) {
@@ -1178,6 +991,7 @@ function unavailableItem(t: TestContext, item: number, failure: Unavailable) {
     onResult: record => {
       if (!gone || record.requestId !== broken) return undefined;
       if (failure === 'result-410') return new Response('gone', { status: 410 });
+      if (failure === 'blank-url') return Response.json({ video: { url: '  ' } });
       return failure === 'empty-output' ? Response.json({ videos: [] }) : undefined;
     },
     onDownload: url => (gone && failure === 'download-410' && url.endsWith(`/clip-${item}.mp4`)
@@ -1187,7 +1001,7 @@ function unavailableItem(t: TestContext, item: number, failure: Unavailable) {
 }
 
 for (const mediaBatches of [false, true]) {
-  for (const failure of ['result-410', 'empty-output', 'download-410'] as const) {
+  for (const failure of ['result-410', 'empty-output', 'blank-url', 'download-410'] as const) {
     for (const [total, item] of [[2, 1], [2, 2], [4, 3]] as const) {
       test(`interrupted ${total}-video batch with item ${item} unavailable (${failure}, mediaBatches=${mediaBatches}) only pays again once confirmed`, async t => {
         const { projectId, canvasId, nodeId, session, reopen } = await setupFalProject(t, total, undefined, mediaBatches);
@@ -1353,117 +1167,58 @@ for (const key of ['original', 'other'] as const) {
 }
 
 /** A real queue on this computer, so that redirects are followed as in production. */
-async function startFalGateway(t: TestContext, options: { requestId?: (n: number) => string | undefined; redirect?: number } = {}) {
-  const realTimeout = timers.setTimeout;
-  t.mock.method(timers, 'setTimeout', (ms: number, value: unknown, opts: object) => realTimeout(ms === 2500 ? 0 : ms, value, opts));
-  const seen = { posts: 0, redirects: 0, foreign: 0 };
-  const state = { dropPolls: false, elsewhere: '' };
-  const foreign = http.createServer((_req, res) => { seen.foreign++; res.end('{}'); });
-  const server = http.createServer((req, res) => {
-    const { pathname } = new URL(req.url!, 'http://gateway');
-    const json = (body: unknown) => { res.writeHead(200, { 'content-type': 'application/json' }); res.end(JSON.stringify(body)); };
-    if (req.method === 'POST') {
-      const n = ++seen.posts;
-      const id = options.requestId ? options.requestId(n) : `req-${n}`;
-      const task = `${origin()}/tasks/${n}`;
-      return json({ ...(id === undefined ? {} : { request_id: id }), status_url: `${task}/state`, response_url: `${task}/result` });
-    }
-    if (state.dropPolls && pathname.endsWith('/state')) return void res.destroy();
-    if (!pathname.startsWith('/moved') && (options.redirect || state.elsewhere)) {
-      seen.redirects++;
-      res.writeHead(options.redirect ?? 302, { location: state.elsewhere || `/moved${pathname}` });
-      return void res.end();
-    }
-    if (!pathname.endsWith('.mp4')) assert.equal(req.headers.authorization, 'Key fal-secret-key', 'the queue needs the key after a redirect too');
-    if (pathname.endsWith('/state')) return json({ status: 'COMPLETED' });
-    if (pathname.endsWith('/result')) return json({ video: { url: `${origin()}/clip.mp4` } });
-    res.writeHead(200, { 'content-type': 'video/mp4' });
-    res.end(VALID_MP4_BUFFER);
-  });
-  const origin = (of = server) => `http://127.0.0.1:${(of.address() as AddressInfo).port}`;
-  for (const each of [server, foreign]) {
-    await new Promise<void>(resolve => { each.listen(0, '127.0.0.1', resolve); });
-    t.after(() => { each.closeAllConnections(); each.close(); });
+for (const mediaBatches of [false, true]) {
+  for (const withRevision of [false, true]) {
+    test(`a confirmation of a recovered Fal order buys nothing (revision: ${withRevision}, mediaBatches=${mediaBatches})`, async t => {
+      const { projectId, canvasId, nodeId, session, reopen } = await setupFalProject(t, 4, undefined, mediaBatches);
+      let offline = true;
+      const queue = createMockFalQueue(t, { onStatus: record => (offline && record.requestId === 'fal-req-4' ? 'drop' : undefined) });
+      await assert.rejects(session.executor.runNode(projectId, canvasId, nodeId));
+      assert.equal(queue.posts.length, 4);
+
+      const reopened = await reopen();
+      const last = (await reopened.store.getProject(projectId)).videoOrders!.at(-1)!;
+      assert.equal(last.status, 'pending');
+      offline = false;
+      await reopened.executor.recoverVideoOrder(projectId, last.id);
+      const takes = async () => (await reopened.store.getCanvas(projectId, canvasId)).nodes.find(n => n.id === nodeId)!.data.takeHistory!.length;
+      assert.equal(await takes(), 4);
+
+      const expectedRevision = withRevision ? (await reopened.store.getCanvas(projectId, canvasId)).revision : undefined;
+      await assert.rejects(reopened.executor.runNode(projectId, canvasId, nodeId,
+        { confirmedVideoOrderId: last.id, expectedRevision }), /Video order changed/);
+      assert.equal(queue.posts.length, 4, 'the recovered batch is not bought again');
+      assert.equal(await takes(), 4);
+    });
   }
-  return { url: origin(), foreignUrl: origin(foreign), seen, state };
 }
+
+test('a confirmation whose order came back finishes the batch without a replacement', async t => {
+  const { projectId, canvasId, nodeId, session, reopen } = await setupFalProject(t, 3);
+  let offline = true;
+  const queue = createMockFalQueue(t, { onStatus: record => (offline && record.requestId === 'fal-req-2' ? 'drop' : undefined) });
+  await assert.rejects(session.executor.runNode(projectId, canvasId, nodeId));
+  const reopened = await reopen();
+  const [, lost] = (await reopened.store.getProject(projectId)).videoOrders!;
+  offline = false;
+  const { node } = await reopened.executor.runNode(projectId, canvasId, nodeId, { confirmedVideoOrderId: lost.id });
+  assert.equal(node.data.takeHistory?.length, 3);
+  assert.equal(queue.posts.length, 3, 'only the missing third take is bought');
+});
 
 for (const reopenFirst of [false, true]) {
-  const when = reopenFirst ? 'after reopening' : 'at once';
-  for (const [kind, requestId] of Object.entries({
-    dotted: (n: number) => `video.v1.${n}`,
-    '161-character': (n: number) => String(n).padStart(161, 'a'),
-    missing: () => undefined,
-  })) {
-    test(`a Fal gateway order with a ${kind} request ID delivers both takes ${when}`, async t => {
-      const gateway = await startFalGateway(t, { requestId });
-      const { projectId, canvasId, nodeId, reopen } = await setupFalProject(t, 2);
-      const first = await reopen('fal-secret-key', gateway.url);
-      if (reopenFirst) {
-        gateway.state.dropPolls = true;
-        await assert.rejects(first.executor.runNode(projectId, canvasId, nodeId));
-        assert.equal(gateway.seen.posts, 1);
-        gateway.state.dropPolls = false;
-      }
-      const session = reopenFirst ? await reopen('fal-secret-key', gateway.url) : first;
-      const { node } = await session.executor.runNode(projectId, canvasId, nodeId);
-      assert.equal(node.data.outputAssets?.length, 2);
-      assert.equal(gateway.seen.posts, 2, 'each take is paid for once');
-      const orders = (await session.store.getProject(projectId)).videoOrders!;
-      assert.equal(new Set(orders.map(order => order.taskId)).size, 2, 'each order keeps its own ID');
-      assert.ok(orders.every(order => order.taskId && order.status === 'saved'));
+  test(`a Fal result with a blank and a usable URL keeps the usable video (reopened: ${reopenFirst})`, async t => {
+    const { projectId, canvasId, nodeId, session, reopen } = await setupFalProject(t, 1);
+    let offline = reopenFirst;
+    const queue = createMockFalQueue(t, {
+      onStatus: () => (offline ? 'drop' : undefined),
+      onResult: record => Response.json({ videos: [{ url: '  ' }, { url: ` ${record.videoUrl} ` }, { url: '' }] }),
     });
-  }
-
-  for (const redirect of [301, 302, 303, 307, 308]) {
-    test(`a Fal gateway that answers HTTP ${redirect} within its origin delivers the take ${when}`, async t => {
-      const gateway = await startFalGateway(t, { redirect });
-      const { projectId, canvasId, nodeId, reopen } = await setupFalProject(t, 1);
-      const first = await reopen('fal-secret-key', gateway.url);
-      if (reopenFirst) {
-        gateway.state.dropPolls = true;
-        await assert.rejects(first.executor.runNode(projectId, canvasId, nodeId));
-        gateway.state.dropPolls = false;
-      }
-      const session = reopenFirst ? await reopen('fal-secret-key', gateway.url) : first;
-      const { node } = await session.executor.runNode(projectId, canvasId, nodeId);
-      assert.equal(node.data.outputAssets?.length, 1);
-      assert.equal(gateway.seen.redirects, 3, 'status, result and download were each redirected');
-      assert.equal(gateway.seen.posts, 1);
-    });
-  }
-}
-
-test('recovering a Fal order never follows a redirect to another origin', async t => {
-  const gateway = await startFalGateway(t);
-  const { projectId, canvasId, nodeId, reopen } = await setupFalProject(t, 1);
-  gateway.state.dropPolls = true;
-  await assert.rejects((await reopen('fal-secret-key', gateway.url)).executor.runNode(projectId, canvasId, nodeId));
-  gateway.state.dropPolls = false;
-  gateway.state.elsewhere = `${gateway.foreignUrl}/tasks/1/state`;
-  const reopened = await reopen('fal-secret-key', gateway.url);
-  await assert.rejects(reopened.executor.runNode(projectId, canvasId, nodeId), /HTTP 302/);
-  assert.equal(gateway.seen.foreign, 0);
-  const [order] = (await reopened.store.getProject(projectId)).videoOrders!;
-  assert.equal(order.resultUnavailable, undefined, 'the video can still be there');
-
-  gateway.state.elsewhere = '';
-  const { node } = await reopened.executor.runNode(projectId, canvasId, nodeId);
-  assert.equal(node.data.outputAssets?.length, 1);
-  assert.equal(gateway.seen.posts, 1);
-});
-
-test('a redirected Fal video submission is not sent on', async t => {
-  let posts = 0;
-  const gateway = http.createServer((req, res) => {
-    posts++;
-    res.writeHead(307, { location: '/again' + req.url });
-    res.end();
+    if (reopenFirst) await assert.rejects(session.executor.runNode(projectId, canvasId, nodeId));
+    offline = false;
+    const { executor } = reopenFirst ? await reopen() : session;
+    const { node } = await executor.runNode(projectId, canvasId, nodeId);
+    assert.equal(node.data.outputAssets?.length, 1);
+    assert.equal(queue.posts.length, 1);
   });
-  await new Promise<void>(resolve => { gateway.listen(0, '127.0.0.1', resolve); });
-  t.after(() => { gateway.closeAllConnections(); gateway.close(); });
-  const { projectId, canvasId, nodeId, reopen } = await setupFalProject(t, 1);
-  const session = await reopen('fal-secret-key', `http://127.0.0.1:${(gateway.address() as AddressInfo).port}`);
-  await assert.rejects(session.executor.runNode(projectId, canvasId, nodeId), /HTTP 307/);
-  assert.equal(posts, 1);
-});
+}

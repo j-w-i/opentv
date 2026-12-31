@@ -5,8 +5,10 @@ import type { ProjectMetadata, VideoOrder } from '../../shared/types.ts';
 // The project lock covers the provisional order, task ID and first settlement.
 export function settleVideoOrder(project: ProjectMetadata, order: VideoOrder, deltaUsd: number, conflictMessage: string) {
   const orders = (project.videoOrders ??= []);
+  // A Fal gateway can reuse a request ID. Its status URL then tells the tasks apart.
   let index = orders.findIndex(o => order.taskId && o.taskId === order.taskId && o.accountHash === order.accountHash
-    && o.workspaceId === order.workspaceId);
+    && o.workspaceId === order.workspaceId
+    && (!o.fal?.statusUrl || !order.fal?.statusUrl || o.fal.statusUrl === order.fal.statusUrl));
   if (order.batch && index < 0) {
     index = orders.findIndex(o => o.id === order.id && o.batch?.key === order.batch?.key);
     if (index < 0 && (order.taskId || order.status !== 'pending')) throw new Error('Video reservation changed.');
