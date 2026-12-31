@@ -130,206 +130,143 @@ async function rawVoiceoverDurationSec(filePath: string): Promise<number> {
 }
 
 interface ScheduleMetrics<T> {
-  lostBound: number;
-  lostTotal: number;
-  truncatedMs: number;
-  boundMissed: number;
-  boundDelayMs: number;
-  perBoundDelayMs: Map<T, number>;
-  perBoundMissed: Set<T>;
-  tightenedStarts: Map<T, number>;
-  scheduledStarts: Map<T, number>;
+  lb: number;
+  lt: number;
+  bt: number;
+  tr: number;
+  bm: number;
+  bd: number;
+  pbd: Map<T, number>;
+  pbm: Set<T>;
+  pk: number;
+  st: Map<T, number>;
 }
 
 function simulateVoiceovers<T extends { clipIndex?: number }>(
   order: readonly T[],
   starts: readonly number[],
   ends: readonly number[],
-  totalSec: number,
-  rawDurs: ReadonlyMap<T, number>,
-  allowSameClipPack: boolean,
+  total: number,
+  durs: ReadonlyMap<T, number>,
+  pack: boolean,
 ): ScheduleMetrics<T> {
-  let voiceoverIdx = 0;
-  let nextVoiceoverSec = 0;
-  let lostBound = 0;
-  let lostTotal = 0;
-  let truncatedMs = 0;
-  let boundMissed = 0;
-  let boundDelayMs = 0;
-  const perBoundDelayMs = new Map<T, number>();
-  const perBoundMissed = new Set<T>();
-  const tightenedStarts = new Map<T, number>();
-  const scheduledStarts = new Map<T, number>();
+  let vi = 0, cur = 0, lb = 0, lt = 0, bt = 0, tr = 0, bm = 0, bd = 0, pk = 0;
+  const pbd = new Map<T, number>(), pbm = new Set<T>(), st = new Map<T, number>();
 
   for (let i = 0; i < order.length; i++) {
-    const track = order[i];
-    const mappedStart = track.clipIndex !== undefined ? starts[track.clipIndex] : undefined;
-    const defaultSlotStart = mappedStart ?? starts[voiceoverIdx] ?? nextVoiceoverSec;
-    let startSec = Math.max(nextVoiceoverSec, defaultSlotStart);
-    const rawDur = rawDurs.get(track) ?? 3;
+    const t = order[i];
+    const ms = t.clipIndex !== undefined ? starts[t.clipIndex] : undefined;
+    let s = Math.max(cur, ms ?? starts[vi] ?? cur);
+    const d = durs.get(t) ?? 3;
 
-    // When a standalone recording follows a bound voiceover on a long clip and jumping to
-    // the next clip start would truncate the remaining standalone/bound audio past totalSec,
-    // allow it to begin immediately after the preceding dialogue finishes inside the same clip.
-    if (allowSameClipPack && track.clipIndex === undefined && nextVoiceoverSec < startSec - 1e-6) {
-      let remainingDur = rawDur;
-      for (let j = i + 1; j < order.length; j++) {
-        if (order[j].clipIndex !== undefined) break;
-        remainingDur += Math.max(0.5, rawDurs.get(order[j]) ?? 3);
+    if (pack && t.clipIndex === undefined && cur < s - 1e-6) {
+      let rem = d;
+      for (let j = i + 1; j < order.length && order[j].clipIndex === undefined; j++) {
+        rem += Math.max(0.5, durs.get(order[j]) ?? 3);
       }
-      if (startSec + remainingDur > totalSec + 1e-6) {
-        const packedStart = Number(nextVoiceoverSec.toFixed(3));
-        const nextBound = order.slice(i + 1).find(t => t.clipIndex !== undefined);
-        const nextBoundStart = nextBound ? starts[nextBound.clipIndex!] : undefined;
-        if (nextBoundStart === undefined || packedStart + Math.max(0.5, rawDur) <= nextBoundStart + 1e-6) {
-          startSec = packedStart;
-          tightenedStarts.set(track, packedStart);
+      if (s + rem > total + 1e-6) {
+        const ps = Number(cur.toFixed(3));
+        const nb = order.slice(i + 1).find(x => x.clipIndex !== undefined);
+        const nbs = nb ? starts[nb.clipIndex!] : undefined;
+        if (nbs === undefined || ps + Math.max(0.5, d) <= nbs + 1e-6) {
+          s = ps;
+          pk++;
         }
       }
     }
 
-    const roundedStartSec = Number(startSec.toFixed(3));
-    scheduledStarts.set(track, roundedStartSec);
-
-    if (startSec >= totalSec - 1e-6) {
-      lostTotal++;
-      if (track.clipIndex !== undefined) lostBound++;
+    st.set(t, Number(s.toFixed(3)));
+    if (s >= total - 1e-6) {
+      lt++;
+      if (t.clipIndex !== undefined) lb++;
     }
-    const overflow = Math.max(0, startSec + rawDur - totalSec);
-    truncatedMs += Math.round(overflow * 1000);
-    if (track.clipIndex !== undefined && mappedStart !== undefined) {
-      const delay = Math.max(0, startSec - mappedStart);
-      const delayMs = Math.round(delay * 1000);
-      boundDelayMs += delayMs;
-      perBoundDelayMs.set(track, delayMs);
-      const clipEnd = ends[track.clipIndex];
-      if (clipEnd !== undefined && startSec >= clipEnd - 1e-6) {
-        boundMissed++;
-        perBoundMissed.add(track);
+    const ov = Math.round(Math.max(0, s + d - total) * 1000);
+    tr += ov;
+    if (t.clipIndex !== undefined && ms !== undefined) {
+      bt += ov;
+      const dm = Math.round(Math.max(0, s - ms) * 1000);
+      bd += dm;
+      pbd.set(t, dm);
+      const ce = ends[t.clipIndex];
+      if (ce !== undefined && s >= ce - 1e-6) {
+        bm++;
+        pbm.add(t);
       }
     }
-    nextVoiceoverSec = startSec + Math.max(0.5, rawDur);
-    voiceoverIdx = track.clipIndex !== undefined ? Math.max(voiceoverIdx, track.clipIndex + 1) : voiceoverIdx + 1;
+    cur = s + Math.max(0.5, d);
+    vi = t.clipIndex !== undefined ? Math.max(vi, t.clipIndex + 1) : vi + 1;
   }
-  return {
-    lostBound,
-    lostTotal,
-    truncatedMs,
-    boundMissed,
-    boundDelayMs,
-    perBoundDelayMs,
-    perBoundMissed,
-    tightenedStarts,
-    scheduledStarts,
-  };
+  return { lb, lt, bt, tr, bm, bd, pbd, pbm, pk, st };
 }
 
-function isParetoAdmissible<T>(cand: ScheduleMetrics<T>, base: ScheduleMetrics<T>): boolean {
-  if (
-    cand.lostBound > base.lostBound ||
-    cand.lostTotal > base.lostTotal ||
-    cand.truncatedMs > base.truncatedMs ||
-    cand.boundMissed > base.boundMissed ||
-    cand.boundDelayMs > base.boundDelayMs
-  ) {
-    return false;
-  }
-  // Never make an individually synchronized bound line late or push an in-clip line past its clip.
-  for (const [track, baseDelay] of base.perBoundDelayMs) {
-    const candDelay = cand.perBoundDelayMs.get(track) ?? 0;
-    if (baseDelay === 0 && candDelay > 0) return false;
-    if (!base.perBoundMissed.has(track) && cand.perBoundMissed.has(track)) return false;
+function isParetoAdmissible<T>(c: ScheduleMetrics<T>, b: ScheduleMetrics<T>): boolean {
+  if (c.lb > b.lb || c.lt > b.lt || c.bt > b.bt || c.tr > b.tr || c.bm > b.bm) return false;
+  const saves = c.lb < b.lb || c.lt < b.lt || c.tr < b.tr;
+  if (!saves && c.bd > b.bd) return false;
+  for (const [t, bd] of b.pbd) {
+    if (!b.pbm.has(t) && c.pbm.has(t)) return false;
+    if (!saves && bd === 0 && (c.pbd.get(t) ?? 0) > 0) return false;
   }
   return true;
 }
 
 function compareMetrics<T>(a: ScheduleMetrics<T>, b: ScheduleMetrics<T>): number {
-  return (
-    a.lostBound - b.lostBound ||
-    a.lostTotal - b.lostTotal ||
-    a.truncatedMs - b.truncatedMs ||
-    a.boundMissed - b.boundMissed ||
-    a.boundDelayMs - b.boundDelayMs ||
-    a.tightenedStarts.size - b.tightenedStarts.size
-  );
+  return a.lb - b.lb || a.lt - b.lt || a.bt - b.bt || a.tr - b.tr || a.bm - b.bm || a.bd - b.bd || a.pk - b.pk;
 }
 
-// Sequential alignment advances a shared voice cursor. Sort bound voiceovers in clipIndex
-// order, and only interleave or pack standalone voiceovers differently from that baseline
-// when the complete resulting schedule strictly improves alignment or truncation without
-// worsening any global or per-line bound-dialogue or truncation metric.
+// Sort bound voiceovers by clipIndex; interleave/pack standalone narration when it strictly
+// improves survival or alignment without pushing any in-clip bound line out of its clip.
 export async function orderIndexedVoiceovers<
   T extends { path: string; role?: string; clipIndex?: number; startSec?: number },
 >(tracks: T[], clips: StitchClipInput[], keepClipAudio = true): Promise<T[]> {
-  const isVoice = (track: T) => track.role === 'voiceover' && track.startSec === undefined;
-  const voices = tracks.filter(isVoice);
-  if (voices.length < 2 || !voices.some(track => track.clipIndex !== undefined)) return tracks;
+  const isV = (t: T) => t.role === 'voiceover' && t.startSec === undefined;
+  const vs = tracks.filter(isV);
+  if (vs.length < 2 || !vs.some(t => t.clipIndex !== undefined)) return tracks;
 
-  const boundSorted = voices
-    .filter(track => track.clipIndex !== undefined)
-    .sort((a, b) => a.clipIndex! - b.clipIndex!);
-  const standalone = voices.filter(track => track.clipIndex === undefined);
+  const bs = vs.filter(t => t.clipIndex !== undefined).sort((a, b) => a.clipIndex! - b.clipIndex!);
+  const ss = vs.filter(t => t.clipIndex === undefined);
+  let nb = 0;
+  const base = vs.map(t => (t.clipIndex !== undefined ? bs[nb++] : t));
+  const replace = (list: T[]) => {
+    let i = 0;
+    return tracks.map(t => (isV(t) ? list[i++] : t));
+  };
+  if (!ss.length) return replace(base);
 
-  let nextBound = 0;
-  const baseline = voices.map(track => (track.clipIndex !== undefined ? boundSorted[nextBound++] : track));
-  if (standalone.length === 0) {
-    let nextVoice = 0;
-    return tracks.map(track => (isVoice(track) ? baseline[nextVoice++] : track));
-  }
+  const tl = await clipTimeline(clips, keepClipAudio);
+  if (!tl) return replace(base);
+  const durs = new Map<T, number>();
+  await Promise.all(vs.map(async t => durs.set(t, await rawVoiceoverDurationSec(t.path))));
 
-  const timeline = await clipTimeline(clips, keepClipAudio);
-  if (!timeline) {
-    let nextVoice = 0;
-    return tracks.map(track => (isVoice(track) ? baseline[nextVoice++] : track));
-  }
-  const { starts, ends, totalSec } = timeline;
-  const rawDurs = new Map<T, number>();
-  await Promise.all(voices.map(async track => rawDurs.set(track, await rawVoiceoverDurationSec(track.path))));
-
-  const baseMetrics = simulateVoiceovers(baseline, starts, ends, totalSec, rawDurs, false);
-  let bestOrder = baseline;
-  let bestMetrics = baseMetrics;
-  let visited = 0;
-  const maxCandidates = 2000;
-  const current: T[] = [];
-
-  const consider = (order: readonly T[]) => {
-    for (const allowPack of [false, true]) {
-      const metrics = simulateVoiceovers(order, starts, ends, totalSec, rawDurs, allowPack);
-      if (isParetoAdmissible(metrics, baseMetrics) && compareMetrics(metrics, bestMetrics) < 0) {
-        bestMetrics = metrics;
-        bestOrder = [...order];
+  const bm = simulateVoiceovers(base, tl.starts, tl.ends, tl.totalSec, durs, false);
+  let best = base, bestM = bm, seen = 0;
+  const cur: T[] = [];
+  const consider = (ord: readonly T[]) => {
+    for (const pack of [false, true]) {
+      const m = simulateVoiceovers(ord, tl.starts, tl.ends, tl.totalSec, durs, pack);
+      if (isParetoAdmissible(m, bm) && compareMetrics(m, bestM) < 0) {
+        bestM = m;
+        best = [...ord];
       }
     }
   };
-
-  consider(baseline);
-  const search = (bIdx: number, sIdx: number) => {
-    if (visited >= maxCandidates) return;
-    if (bIdx === boundSorted.length && sIdx === standalone.length) {
-      visited++;
-      consider(current);
+  consider(base);
+  const dfs = (bi: number, si: number) => {
+    if (seen >= 2000) return;
+    if (bi === bs.length && si === ss.length) {
+      seen++;
+      consider(cur);
       return;
     }
-    if (sIdx < standalone.length) {
-      current.push(standalone[sIdx]);
-      search(bIdx, sIdx + 1);
-      current.pop();
-    }
-    if (bIdx < boundSorted.length) {
-      current.push(boundSorted[bIdx]);
-      search(bIdx + 1, sIdx);
-      current.pop();
-    }
+    if (si < ss.length) { cur.push(ss[si]); dfs(bi, si + 1); cur.pop(); }
+    if (bi < bs.length) { cur.push(bs[bi]); dfs(bi + 1, si); cur.pop(); }
   };
-  search(0, 0);
+  dfs(0, 0);
 
-  const finalVoices = bestOrder.map(track => {
-    const startSec = bestMetrics.scheduledStarts.get(track);
-    if (startSec === undefined) return track;
-    const scheduledEndSec = Number((startSec + Math.max(0.5, rawDurs.get(track) ?? 3)).toFixed(3));
-    return { ...track, startSec, scheduledEndSec };
-  });
-  let nextVoice = 0;
-  return tracks.map(track => (isVoice(track) ? finalVoices[nextVoice++] : track));
+  return replace(best.map(t => {
+    const startSec = bestM.st.get(t);
+    if (startSec === undefined) return t;
+    const scheduledEndSec = Number((startSec + Math.max(0.5, durs.get(t) ?? 3)).toFixed(3));
+    return { ...t, startSec, scheduledEndSec };
+  }));
 }
