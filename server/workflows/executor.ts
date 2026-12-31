@@ -2100,7 +2100,7 @@ export class WorkflowExecutor {
           return { node, canvas, job };
         }
         const confirmation = media && choice?.action === 'all' ? undefined : videoConfirmation(latest, canvas, requestedNode, order, supersede, this.store.mediaBatches,
-          guarded, continuedFromFal ? undefined : options.confirmedVideoOrderId);
+          guarded, continuedFromFal && options.confirmedVideoOrderId === order?.id ? undefined : options.confirmedVideoOrderId);
         if (confirmation === 'changed') throw new NodeValidationError('Video order changed. Check Jobs again. / 视频订单已变化，请重新核对任务队列。');
         if (confirmation) {
           if (guarded) await receipt.check();

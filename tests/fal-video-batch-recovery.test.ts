@@ -981,7 +981,17 @@ for (const change of ['prompt', 'batchCount'] as const) {
   });
 }
 
-type Unavailable = 'result-410' | 'empty-output' | 'blank-url' | 'download-410';
+/** Results of a completed request that hold no video, however often they are read. */
+const unusableResults = {
+  'empty-output': () => Response.json({ videos: [] }),
+  'blank-url': () => Response.json({ video: { url: '  ' } }),
+  'relative-url': () => Response.json({ video: { url: '/files/clip.mp4' } }),
+  'unsupported-url': () => Response.json({ videos: [{ url: 'ftp://files.example/clip.mp4' }, { url: 'https://' }] }),
+  'no-content': () => new Response(null, { status: 204 }),
+  html: () => new Response('<!doctype html><title>Gateway</title>', { headers: { 'content-type': 'text/html' } }),
+  'truncated-json': () => new Response('{"video":{"url":"https://v3.fal.media/fi', { headers: { 'content-type': 'application/json' } }),
+};
+type Unavailable = 'result-410' | 'download-410' | keyof typeof unusableResults;
 
 // Interrupts one item of a batch after Fal completed it. Its result stays gone until `restore`.
 function unavailableItem(t: TestContext, item: number, failure: Unavailable) {
@@ -991,8 +1001,7 @@ function unavailableItem(t: TestContext, item: number, failure: Unavailable) {
     onResult: record => {
       if (!gone || record.requestId !== broken) return undefined;
       if (failure === 'result-410') return new Response('gone', { status: 410 });
-      if (failure === 'blank-url') return Response.json({ video: { url: '  ' } });
-      return failure === 'empty-output' ? Response.json({ videos: [] }) : undefined;
+      return failure === 'download-410' ? undefined : unusableResults[failure]();
     },
     onDownload: url => (gone && failure === 'download-410' && url.endsWith(`/clip-${item}.mp4`)
       ? new Response('expired', { status: 410 }) : undefined),
@@ -1001,7 +1010,7 @@ function unavailableItem(t: TestContext, item: number, failure: Unavailable) {
 }
 
 for (const mediaBatches of [false, true]) {
-  for (const failure of ['result-410', 'empty-output', 'blank-url', 'download-410'] as const) {
+  for (const failure of ['result-410', 'download-410', ...Object.keys(unusableResults) as Array<keyof typeof unusableResults>] as const) {
     for (const [total, item] of [[2, 1], [2, 2], [4, 3]] as const) {
       test(`interrupted ${total}-video batch with item ${item} unavailable (${failure}, mediaBatches=${mediaBatches}) only pays again once confirmed`, async t => {
         const { projectId, canvasId, nodeId, session, reopen } = await setupFalProject(t, total, undefined, mediaBatches);
@@ -1207,12 +1216,12 @@ test('a confirmation whose order came back finishes the batch without a replacem
 });
 
 for (const reopenFirst of [false, true]) {
-  test(`a Fal result with a blank and a usable URL keeps the usable video (reopened: ${reopenFirst})`, async t => {
+  test(`a Fal result with unusable URLs and a usable one keeps the usable video (reopened: ${reopenFirst})`, async t => {
     const { projectId, canvasId, nodeId, session, reopen } = await setupFalProject(t, 1);
     let offline = reopenFirst;
     const queue = createMockFalQueue(t, {
       onStatus: () => (offline ? 'drop' : undefined),
-      onResult: record => Response.json({ videos: [{ url: '  ' }, { url: ` ${record.videoUrl} ` }, { url: '' }] }),
+      onResult: record => Response.json({ videos: [{ url: '  ' }, { url: '/files/clip.mp4' }, { url: ` ${record.videoUrl} ` }, { url: 'ftp://files.example/clip.mp4' }] }),
     });
     if (reopenFirst) await assert.rejects(session.executor.runNode(projectId, canvasId, nodeId));
     offline = false;
@@ -1220,5 +1229,44 @@ for (const reopenFirst of [false, true]) {
     const { node } = await executor.runNode(projectId, canvasId, nodeId);
     assert.equal(node.data.outputAssets?.length, 1);
     assert.equal(queue.posts.length, 1);
+  });
+}
+
+test('a connection that breaks while the Fal result is read leaves the original order to be retried', async t => {
+  const { projectId, canvasId, nodeId, session, reopen } = await setupFalProject(t, 2);
+  let broken = true;
+  const queue = createMockFalQueue(t, {
+    onResult: record => (broken && record.requestId === 'fal-req-2' ? new Response(new ReadableStream({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode('{"video":'));
+        controller.error(new TypeError('terminated'));
+      },
+    })) : undefined),
+  });
+  await assert.rejects(session.executor.runNode(projectId, canvasId, nodeId), /terminated/);
+  const reopened = await reopen();
+  const order = (await reopened.store.getProject(projectId)).videoOrders!.at(-1)!;
+  assert.equal(order.resultUnavailable, undefined);
+  await assert.rejects(reopened.executor.runNode(projectId, canvasId, nodeId, { confirmedVideoOrderId: order.id }), /terminated/);
+  broken = false;
+  const { node } = await reopened.executor.runNode(projectId, canvasId, nodeId);
+  assert.equal(node.data.outputAssets?.length, 2);
+  assert.equal(queue.posts.length, 2, 'the original order delivers the second video');
+});
+
+for (const item of [1, 2]) {
+  test(`an unrelated confirmation buys nothing after a 4-video Fal batch was interrupted at item ${item}`, async t => {
+    const { projectId, canvasId, nodeId, session, reopen } = await setupFalProject(t, 4);
+    let offline = true;
+    const queue = createMockFalQueue(t, { onStatus: record => (offline && record.requestId === `fal-req-${item}` ? 'drop' : undefined) });
+    await assert.rejects(session.executor.runNode(projectId, canvasId, nodeId));
+    const reopened = await reopen();
+    offline = false;
+    await assert.rejects(reopened.executor.runNode(projectId, canvasId, nodeId, { confirmedVideoOrderId: 'other-order' }), /Video order changed/);
+    assert.equal(queue.posts.length, item);
+
+    const { node } = await reopened.executor.runNode(projectId, canvasId, nodeId);
+    assert.equal(node.data.outputAssets?.length, 4);
+    assert.equal(queue.posts.length, 4, 'an ordinary retry buys only the missing videos');
   });
 }

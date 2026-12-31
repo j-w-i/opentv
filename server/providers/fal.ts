@@ -107,6 +107,10 @@ export async function listFalModels(options: {
   }
 }
 
+/** What `downloadMediaOutput` can read: an absolute web address, a data URL or bare base64. */
+const isDownloadable = (output: string) => /^https?:$/.test(URL.parse(output)?.protocol ?? '') ||
+  /^data:[^;]+;base64,./is.test(output) || /^[A-Za-z0-9+/=\s]{64,}$/.test(output);
+
 function extractFalOutputs(result: any, modality: ModelModality): string[] {
   const raw =
     result?.outputs ??
@@ -125,7 +129,7 @@ function extractFalOutputs(result: any, modality: ModelModality): string[] {
           : [],
     )
     .map(url => url.trim())
-    .filter(Boolean)
+    .filter(isDownloadable)
     .slice(0, 8);
 }
 
@@ -308,8 +312,16 @@ async function fetchFalUrls(
     await res.body?.cancel().catch(() => {});
     throw falHttpError('result fetch', res.status);
   }
-  const urls = extractFalOutputs(await res.json(), mod);
-  if (!urls.length) throw new ResultUnavailableError('fal completed without media output');
+  // A broken connection fails here and can be retried. An answer that arrived but holds no usable media cannot.
+  const body = await res.text();
+  let result: unknown;
+  try {
+    result = JSON.parse(body);
+  } catch (error) {
+    throw new ResultUnavailableError('fal completed without a readable result', { cause: error });
+  }
+  const urls = extractFalOutputs(result, mod);
+  if (!urls.length) throw new ResultUnavailableError('fal completed without usable media output');
   return urls;
 }
 
