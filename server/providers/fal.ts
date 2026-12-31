@@ -179,8 +179,17 @@ async function falDownload<T>(download: Promise<T>) {
   });
 }
 
-const falGet = (u: URL, key: string, signal: AbortSignal | undefined, redirect?: RequestRedirect) =>
-  fetch(u.href, { headers: falHeaders(key), ...(redirect ? { redirect } : {}), signal: requestSignal(signal, 30_000) });
+// A saved order's URLs lead only to its own origin, so `ownOrigin` checks each redirect before following it.
+async function falGet(u: URL, key: string, signal: AbortSignal | undefined, ownOrigin = false) {
+  for (let hops = 0; ; hops++) {
+    const res = await fetch(u.href, { headers: falHeaders(key), redirect: ownOrigin ? 'manual' : 'follow', signal: requestSignal(signal, 30_000) });
+    const location = ownOrigin && hops < 5 && [301, 302, 303, 307, 308].includes(res.status) && res.headers.get('location');
+    const next = location ? trustedFalUrl(URL.parse(location, u)?.href, u.origin) : null;
+    if (!next) return res;
+    await res.body?.cancel().catch(() => {});
+    u = next;
+  }
+}
 
 export async function generateFalMedia(opts: {
   apiKey: string;
@@ -225,6 +234,8 @@ export async function generateFalMedia(opts: {
     method: 'POST',
     headers,
     body: JSON.stringify(payload),
+    // A redirected submission could place a second paid order.
+    ...(opts.onAccepted ? { redirect: 'manual' as const } : {}),
     signal: requestSignal(opts.signal, 90_000),
   });
   if (!submitRes.ok) {
@@ -244,11 +255,9 @@ export async function generateFalMedia(opts: {
   if (!statusUrl || !responseUrl) {
     throw new Error('fal returned untrusted queue URL');
   }
-  const requestId = falReqId(submitted, statusUrl);
-  if (opts.onAccepted) {
-    if (!requestId) throw new Error('fal did not return a request ID');
-    await opts.onAccepted({ requestId, statusUrl: statusUrl.href, responseUrl: responseUrl.href });
-  }
+  // Gateways may omit the ID. The order is paid for, so name it after its status URL.
+  const requestId = falReqId(submitted, statusUrl) || `fal-${hash('sha256', statusUrl.href).slice(0, 24)}`;
+  await opts.onAccepted?.({ requestId, statusUrl: statusUrl.href, responseUrl: responseUrl.href });
 
   const deadline = Date.now() + (opts.timeoutMs ?? (opts.modality === 'video' ? 300_000 : 180_000));
   let generationError: unknown;
@@ -286,13 +295,13 @@ export async function generateFalMedia(opts: {
   // Once completion is known, stopping the download cannot cancel generation.
   opts.signal?.throwIfAborted();
   const urls = await fetchFalUrls(responseUrl, opts.apiKey, opts.modality, opts.signal);
-  return { urls, requestId: requestId || 'fal' };
+  return { urls, requestId };
 }
 
 async function fetchFalUrls(
-  u: URL, key: string, mod: Exclude<ModelModality, 'text'>, sig?: AbortSignal, redir?: RequestRedirect,
+  u: URL, key: string, mod: Exclude<ModelModality, 'text'>, sig?: AbortSignal, ownOrigin?: boolean,
 ): Promise<string[]> {
-  const res = await falGet(u, key, sig, redir);
+  const res = await falGet(u, key, sig, ownOrigin);
   if (!res.ok) {
     await res.body?.cancel().catch(() => {});
     throw falHttpError('result fetch', res.status);
@@ -350,7 +359,7 @@ export async function recoverFalVideo(
   if (!sUrl || !rUrl) throw new VideoRecoveryAccessError(403);
   if (o.status !== 'succeeded') {
     sig?.throwIfAborted();
-    const sr = await falGet(sUrl, p.apiKey, sig, 'error');
+    const sr = await falGet(sUrl, p.apiKey, sig, true);
     if (!sr.ok) {
       await sr.body?.cancel().catch(() => {});
       if (sr.status >= 500 || sr.status === 429) return undefined;
@@ -366,7 +375,7 @@ export async function recoverFalVideo(
     await update('succeeded');
   }
   sig?.throwIfAborted();
-  const urls = await fetchFalUrls(rUrl, p.apiKey, 'video', sig, 'error');
+  const urls = await fetchFalUrls(rUrl, p.apiKey, 'video', sig, true);
   const bufs: Buffer[] = [];
   for (const u of urls) {
     sig?.throwIfAborted();
