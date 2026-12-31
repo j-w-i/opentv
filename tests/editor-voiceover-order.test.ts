@@ -40,9 +40,12 @@ const HZ: Record<string, number> = { B: 400, X: 600, Y: 800, Z: 1000 };
 
 /** `voices` are in canvas order, `starts` in seconds. B belongs to the second clip. */
 const cases: Array<{ clips: number[]; voices: Array<[string, number]>; starts: Record<string, number> }> = [
-  // B can wait for up to 0.8 s and still finish in its clip. The first two are below a 500 ms wait.
-  ...[3.4, 3.49, 3.51, 3.6].flatMap(narration => ([[['B', 3.2], ['Z', narration]], [['Z', narration], ['B', 3.2]]] as Array<Array<[string, number]>>)
-    .map(voices => ({ clips: [3, 4], voices, starts: { Z: 0, B: narration } }))),
+  // B can wait and still finish in its clip. The first two waits are below 500 ms. In the last two, B waits
+  // for longer than the narration that this saves.
+  ...([[3, 4, 3.2, 3.4], [3, 4, 3.2, 3.49], [3, 4, 3.2, 3.51], [3, 4, 3.2, 3.6], [2, 4, 1.9, 3.6], [3, 6, 2.9, 5.8]])
+    .flatMap(([first, second, dialogue, narration]) =>
+      ([[['B', dialogue], ['Z', narration]], [['Z', narration], ['B', dialogue]]] as Array<Array<[string, number]>>)
+        .map(voices => ({ clips: [first, second], voices, starts: { Z: 0, B: narration } }))),
   // Shorter narration takes the time before the dialogue if an earlier recording is too long for it.
   { clips: [2, 4], voices: [['B', 1.2], ['Z', 2.8], ['Y', 0.6], ['X', 0.6]], starts: { Y: 0, X: 0.6, B: 2, Z: 3.2 } },
   { clips: [2, 4], voices: [['B', 1.2], ['Z', 2.8], ['Y', 1.2]], starts: { Y: 0, B: 2, Z: 3.2 } },
@@ -150,6 +153,40 @@ test('#940: recordings that fit around synchronized dialogue are never cut, over
     }
   }
   assert.ok(reordered > 10, `expected the generated range to exercise reordering, got ${reordered}`);
+});
+
+test('#940: every recording plays in full if some order allows it with the dialogue within its caption', () => {
+  const orders = <T>(items: T[]): T[][] => items.length < 2 ? [items]
+    : items.flatMap((item, i) => orders(items.toSpliced(i, 1)).map(rest => [item, ...rest]));
+  let possible = 0;
+  for (const bounds of [[0, 2000, 6000], [0, 3000, 9000], [0, 1000, 4000, 6000]]) {
+    const caption = bounds[2] - 150;
+    for (let dialogue = 700; dialogue <= 3100; dialogue += 400) for (let narration = 600; narration <= 6000; narration += 300) {
+      for (const extra of [undefined, 500, 1100]) {
+        const bound: VoiceoverLine = { ms: dialogue, clipIndex: 1 };
+        const lines = [bound, { ms: narration }, ...(extra ? [{ ms: extra }] : [])];
+        const fits = orders(lines).some(order => {
+          let free = 0;
+          return order.every(line => {
+            const start = line === bound ? Math.max(free, bounds[1]) : free;
+            free = start + line.ms;
+            return free <= (line === bound ? caption : bounds.at(-1)!);
+          });
+        });
+        if (!fits) continue;
+        possible++;
+        for (const order of orders(lines)) {
+          for (const [line, start] of planVoiceovers(order, bounds)) {
+            const label = JSON.stringify({ bounds, order, line, start });
+            assert.ok(start + line.ms <= bounds.at(-1)! + 50, `a recording was cut: ${label}`);
+            // Narration that the canvas puts before the dialogue may hold it up for longer.
+            if (line === bound && order[0] === bound) assert.ok(start >= bounds[1] && start + line.ms <= caption, `dialogue left its caption: ${label}`);
+          }
+        }
+      }
+    }
+  }
+  assert.ok(possible > 100, `expected the generated range to have many such cases, got ${possible}`);
 });
 
 test('#940: narration keeps the canvas order if every recording can be heard that way', () => {

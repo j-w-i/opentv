@@ -95,11 +95,17 @@ interface VoiceoverPlan<T> {
   lost: number;
   late: number;
   packed: number;
+  /** Every recording plays in full, and bound dialogue within its caption. A loss of 50 ms in all is inaudible. */
+  whole: boolean;
 }
+
+/** Captions leave the screen 150 ms before the cut, but stay for at least 800 ms. */
+const captionEnd = (clipIndex: number, bounds: number[]) =>
+  Math.min(bounds[clipIndex + 1], Math.max(bounds[clipIndex] + 800, bounds[clipIndex + 1] - 150));
 
 /** Plays `order` one recording at a time, as `alignSequentialAudioTracks` does. All times are milliseconds. */
 function playInOrder<T extends VoiceoverLine>(order: T[], bounds: number[], pack: boolean): VoiceoverPlan<T> {
-  const plan: VoiceoverPlan<T> = { lines: new Map(), unheard: 0, lost: 0, late: 0, packed: 0 };
+  const plan: VoiceoverPlan<T> = { lines: new Map(), unheard: 0, lost: 0, late: 0, packed: 0, whole: true };
   const end = bounds.at(-1)!;
   let slot = 0;
   let free = 0;
@@ -123,6 +129,7 @@ function playInOrder<T extends VoiceoverLine>(order: T[], bounds: number[], pack
     plan.late += late;
     plan.lost += lost;
     if (lost > line.ms * 0.6) plan.unheard++;
+    if (plan.lost > 50 || (due !== undefined && start + line.ms - lost > captionEnd(line.clipIndex!, bounds))) plan.whole = false;
     left -= line.ms;
     free = start + Math.max(500, line.ms);
     slot = line.clipIndex === undefined ? slot + 1 : Math.max(slot, line.clipIndex + 1);
@@ -133,8 +140,9 @@ function playInOrder<T extends VoiceoverLine>(order: T[], bounds: number[], pack
 /**
  * Whether `next` may replace the canvas order. Silence and lost sync are both counted in milliseconds:
  * - It never loses more narration in total, and never leaves more recordings mostly (over 60%) unheard.
- * - Bound dialogue is delayed only to save more narration than the delay itself, and still finishes within
- *   its clip and caption. The delay is at most 500 ms, unless everything then fits or a recording is rescued.
+ * - Bound dialogue is delayed only if it still finishes within its clip and caption, and either everything is
+ *   then heard with its caption or it saves more narration than the delay itself. The delay is at most
+ *   500 ms, unless everything then fits or a recording is rescued.
  * - Only to rescue a recording that is otherwise mostly unheard may dialogue run past its caption, up to
  *   the end of its clip, or any recording give up its tail: at most 35% of it and 500 ms.
  */
@@ -146,13 +154,11 @@ function mayReplace<T extends VoiceoverLine>(next: VoiceoverPlan<T>, base: Voice
     if (lost - was.lost > (rescues ? Math.min(500, line.ms * 0.35) : 0)) return false;
     if (late <= was.late) continue;
     delay += late - was.late;
-    const from = bounds[line.clipIndex!];
-    const to = bounds[line.clipIndex! + 1];
-    // Captions leave the screen 150 ms before the cut, but stay for at least 800 ms.
-    const latest = rescues ? to : Math.min(to, Math.max(from + 800, to - 150));
-    if (start + line.ms - lost > latest || (late - was.late > 500 && next.lost && !rescues)) return false;
+    const latest = rescues ? bounds[line.clipIndex! + 1] : captionEnd(line.clipIndex!, bounds);
+    if (start + line.ms - lost > latest || (late - was.late > 500 && next.lost > 50 && !rescues)) return false;
   }
-  return next.unheard <= base.unheard && next.lost <= base.lost && (!delay || delay < base.lost - next.lost);
+  return next.unheard <= base.unheard && next.lost <= base.lost &&
+    (!delay || (next.whole && !base.whole) || delay < base.lost - next.lost);
 }
 
 /**
@@ -162,7 +168,8 @@ function mayReplace<T extends VoiceoverLine>(next: VoiceoverPlan<T>, base: Voice
 export function planVoiceovers<T extends VoiceoverLine>(base: T[], bounds: number[]): Array<[T, number]> {
   const current = playInOrder(base, bounds, false);
   const better = (plan: VoiceoverPlan<T>, than: VoiceoverPlan<T>) =>
-    (plan.unheard - than.unheard || plan.lost + plan.late - than.lost - than.late || plan.packed - than.packed) < 0;
+    (plan.unheard - than.unheard || Number(than.whole) - Number(plan.whole) ||
+      plan.lost + plan.late - than.lost - than.late || plan.packed - than.packed) < 0;
   const improve = (best: VoiceoverPlan<T>, order: T[]) => {
     for (const pack of [false, true]) {
       const plan = playInOrder(order, bounds, pack);
@@ -213,7 +220,8 @@ export function planVoiceovers<T extends VoiceoverLine>(base: T[], bounds: numbe
       }
     }
     if (better(moved, best) &&
-      (moved.unheard < best.unheard || best.lost - moved.lost > 50 || best.late - moved.late > 500)) best = moved;
+      (moved.unheard < best.unheard || best.lost - moved.lost > 50 || best.late - moved.late > 500 ||
+        (moved.whole && !best.whole))) best = moved;
   }
   return Array.from(best.lines, ([line, { start }]) => [line, start]);
 }
