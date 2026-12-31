@@ -1375,7 +1375,7 @@ export class WorkflowExecutor {
       rawAudioTracks.length > 0 && !plannedUpstreamNodeIds && canonicalizeVideoMode(node.data.mode) !== 'reference-to-video'
         ? await ffmpegMedia.alignSequentialAudioTracks(
             clipsForTiming,
-            await orderIndexedVoiceovers(rawAudioTracks, clipsForTiming, signal, effectiveKeepClipAudio),
+            await orderIndexedVoiceovers(rawAudioTracks, clipsForTiming, signal, effectiveKeepClipAudio, shots),
             signal,
             effectiveKeepClipAudio,
           )

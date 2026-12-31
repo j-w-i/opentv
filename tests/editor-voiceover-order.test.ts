@@ -36,10 +36,18 @@ function toneAudible(pcm: Buffer, startSec: number, hz: number): boolean {
   return Math.hypot(real, imaginary) / 400 > 100;
 }
 
-const HZ: Record<string, number> = { B: 400, X: 600, Y: 800, Z: 1000 };
+const HZ: Record<string, number> = { O: 1200, B: 400, X: 600, Y: 800, Z: 1000 };
 
-/** `voices` are in canvas order, `starts` in seconds. B belongs to the second clip. */
-const cases: Array<{ clips: number[]; voices: Array<[string, number]>; starts: Record<string, number> }> = [
+interface ExportCase {
+  clips: number[];
+  /** Name and seconds, in canvas order. O belongs to the first clip and B to the last. */
+  voices: Array<[string, number]>;
+  starts: Record<string, number>;
+  /** Manually timed caption of B, in seconds from the start of its clip. */
+  caption?: [number, number];
+}
+
+const cases: ExportCase[] = [
   // B can wait and still finish in its clip. The first two waits are below 500 ms. In the last two, B waits
   // for longer than the narration that this saves.
   ...([[3, 4, 3.2, 3.4], [3, 4, 3.2, 3.49], [3, 4, 3.2, 3.51], [3, 4, 3.2, 3.6], [2, 4, 1.9, 3.6], [3, 6, 2.9, 5.8]])
@@ -49,10 +57,18 @@ const cases: Array<{ clips: number[]; voices: Array<[string, number]>; starts: R
   // Shorter narration takes the time before the dialogue if an earlier recording is too long for it.
   { clips: [2, 4], voices: [['B', 1.2], ['Z', 2.8], ['Y', 0.6], ['X', 0.6]], starts: { Y: 0, X: 0.6, B: 2, Z: 3.2 } },
   { clips: [2, 4], voices: [['B', 1.2], ['Z', 2.8], ['Y', 1.2]], starts: { Y: 0, B: 2, Z: 3.2 } },
+  // An opening line fills its whole clip, so it outlasts its automatic caption without being delayed.
+  { clips: [1, 2, 4], voices: [['O', 1], ['B', 1.9], ['Z', 3.6]], starts: { O: 0, Z: 1, B: 4.6 } },
+  { clips: [1, 2, 4], voices: [['O', 1], ['Z', 3.6], ['B', 1.9]], starts: { O: 0, Z: 1, B: 4.6 } },
+  // A manually timed caption ends with its recording. Narration that does not fit cannot delay it.
+  { clips: [3, 4], voices: [['B', 1.9], ['Z', 4.4]], starts: { B: 3, Z: 4.9 }, caption: [0, 1.9] },
+  { clips: [3, 6], voices: [['Z', 3.9], ['B', 1.9]], starts: { B: 3, Z: 4.9 }, caption: [0, 1.9] },
 ];
 
-for (const { clips, voices, starts } of cases) {
-  test(`#940: ZIP export of ${clips.join('s+')}s clips plays ${voices.map(([id, sec]) => `${id} ${sec}s`).join(', ')} in full`, async t => {
+for (const { clips, voices, starts, caption } of cases) {
+  const total = clips.reduce((sum, sec) => sum + sec, 0);
+  const last = clips.length - 1;
+  test(`#940: ZIP export of ${clips.join('s+')}s clips plays ${voices.map(([id, sec]) => `${id} ${sec}s`).join(', ')} ${caption ? 'with a manually timed caption' : 'in full'}`, async t => {
     const root = await mkdtemp(path.join(os.tmpdir(), 'editor-voice-order-'));
     const server = await createServer({
       projectsDir: path.join(root, 'projects'),
@@ -82,7 +98,13 @@ for (const { clips, voices, starts } of cases) {
       id: 'script', type: 'script', position: { x: 0, y: 0 },
       data: {
         label: 'Script', nodeType: 'script', status: 'completed',
-        scriptShots: [{ id: 'sb', index: 1, title: 'B', scene: 'B', visualPrompt: 'B', durationSec: clips[1], dialogue: 'Caption B', videoNodeId: 'clip-1', audioNodeId: 'B' }],
+        scriptShots: [
+          ...(starts.O === undefined ? [] : [{ id: 'so', index: 1, title: 'O', scene: 'O', visualPrompt: 'O', durationSec: clips[0], dialogue: 'Caption O', videoNodeId: 'clip-0', audioNodeId: 'O' }]),
+          {
+            id: 'sb', index: last + 1, title: 'B', scene: 'B', visualPrompt: 'B', durationSec: clips[last], dialogue: 'Caption B', videoNodeId: `clip-${last}`, audioNodeId: 'B',
+            ...(caption ? { lines: [{ startSec: caption[0], endSec: caption[1], text: 'Caption B', speakerName: 'B' }] } : {}),
+          },
+        ],
       },
     }];
     for (const [i, sec] of clips.entries()) {
@@ -116,9 +138,11 @@ for (const { clips, voices, starts } of cases) {
       const { stdout: srt } = await exec('ffmpeg', ['-v', 'error', '-i', output, '-map', '0:s:0', '-f', 'srt', '-']);
       const { stdout: pcm } = await exec('ffmpeg', ['-v', 'error', '-i', output, '-vn', '-ar', '8000', '-ac', '1', '-f', 's16le', '-'], { encoding: 'buffer' });
 
-      assert.match(srt, new RegExp(`00:00:0${clips[0]},000 --> 00:00:0${clips[0] + clips[1] - 1},850\\r?\\nCaption B`), route);
+      const shown = total - clips[last];
+      const time = (sec: number) => `00:00:0${sec.toFixed(3).replace('.', ',')}`;
+      assert.match(srt, new RegExp(`${time(shown + (caption?.[0] ?? 0))} --> ${time(shown + (caption?.[1] ?? clips[last] - 0.15))}\\r?\\nCaption B`), route);
       for (const [id, sec] of voices) {
-        for (const at of [0.05, sec / 2, sec - 0.15]) {
+        for (const at of [0.05, sec / 2, sec - 0.15].filter(at => starts[id] + at + 0.1 < total)) {
           const others = Object.keys(starts).filter(other => other !== id && toneAudible(pcm, starts[id] + at, HZ[other]));
           assert.ok(toneAudible(pcm, starts[id] + at, HZ[id]), `${route}: ${id} must be audible ${at.toFixed(2)} s after its start at ${starts[id]} s`);
           assert.deepEqual(others, [], `${route}: no recording may overlap ${id}`);
@@ -159,34 +183,70 @@ test('#940: every recording plays in full if some order allows it with the dialo
   const orders = <T>(items: T[]): T[][] => items.length < 2 ? [items]
     : items.flatMap((item, i) => orders(items.toSpliced(i, 1)).map(rest => [item, ...rest]));
   let possible = 0;
-  for (const bounds of [[0, 2000, 6000], [0, 3000, 9000], [0, 1000, 4000, 6000]]) {
-    const caption = bounds[2] - 150;
+  for (const [clipIndex, bounds] of [[1, [0, 2000, 6000]], [1, [0, 3000, 9000]], [1, [0, 1000, 4000, 6000]], [2, [0, 1000, 3000, 7000]]] as const) {
+    const caption = bounds[clipIndex + 1] - 150;
     for (let dialogue = 700; dialogue <= 3100; dialogue += 400) for (let narration = 600; narration <= 6000; narration += 300) {
-      for (const extra of [undefined, 500, 1100]) {
-        const bound: VoiceoverLine = { ms: dialogue, clipIndex: 1 };
-        const lines = [bound, { ms: narration }, ...(extra ? [{ ms: extra }] : [])];
-        const fits = orders(lines).some(order => {
+      for (const extra of [undefined, 500, 1100, 'opening'] as const) {
+        const bound: VoiceoverLine = { ms: dialogue, clipIndex };
+        // An opening line fills the first clip, so it only stays in sync if it plays first.
+        const opening: VoiceoverLine | undefined = extra === 'opening' ? { ms: bounds[1], clipIndex: 0 } : undefined;
+        const lines = [...(opening ? [opening] : []), bound, { ms: narration }, ...(typeof extra === 'number' ? [{ ms: extra }] : [])];
+        const played = orders(lines).filter(order => !opening || order.indexOf(opening) < order.indexOf(bound));
+        const fits = played.some(order => {
           let free = 0;
-          return order.every(line => {
-            const start = line === bound ? Math.max(free, bounds[1]) : free;
+          return (!opening || order[0] === opening) && order.every(line => {
+            const start = line === bound ? Math.max(free, bounds[clipIndex]) : free;
             free = start + line.ms;
             return free <= (line === bound ? caption : bounds.at(-1)!);
           });
         });
         if (!fits) continue;
         possible++;
-        for (const order of orders(lines)) {
-          for (const [line, start] of planVoiceovers(order, bounds)) {
+        for (const order of played) {
+          for (const [line, start] of planVoiceovers(order, [...bounds])) {
             const label = JSON.stringify({ bounds, order, line, start });
             assert.ok(start + line.ms <= bounds.at(-1)! + 50, `a recording was cut: ${label}`);
             // Narration that the canvas puts before the dialogue may hold it up for longer.
-            if (line === bound && order[0] === bound) assert.ok(start >= bounds[1] && start + line.ms <= caption, `dialogue left its caption: ${label}`);
+            if (line === bound && order.find(other => other !== opening) === bound && (!opening || order[0] === opening)) assert.ok(start >= bounds[clipIndex] && start + line.ms <= caption, `dialogue left its caption: ${label}`);
           }
         }
       }
     }
   }
   assert.ok(possible > 100, `expected the generated range to have many such cases, got ${possible}`);
+});
+
+test('#940: dialogue is never moved past its manually timed caption', () => {
+  let reordered = 0;
+  for (const bounds of [[0, 3000, 7000], [0, 2000, 5000, 9000]]) for (const captionMs of [900, 1900, 2600]) {
+    for (let dialogue = 700; dialogue <= captionMs; dialogue += 300) for (let narration = 500; narration <= 6000; narration += 250) {
+      for (const extra of [500, 1800, 3500]) for (const at of [0, 1, 2]) {
+        const bound: VoiceoverLine = { ms: dialogue, clipIndex: 1, captionMs };
+        const order = ([{ ms: narration }, { ms: extra }] as VoiceoverLine[]).toSpliced(at, 0, bound);
+        // In canvas order, only the narration before it can hold up the dialogue.
+        const [first, second] = order;
+        const ready = at === 0 ? 0 : at === 1 ? Math.max(500, first.ms)
+          : Math.max(Math.max(500, first.ms), bounds[1]) + Math.max(500, second.ms);
+        const plan = planVoiceovers(order, bounds);
+        const start = plan.find(([line]) => line === bound)![1];
+        const latest = Math.max(ready, bounds[1], bounds[1] + captionMs - dialogue);
+        assert.ok(start <= latest, JSON.stringify({ bounds, order, plan }));
+        if (plan.some(([line], i) => line !== order[i])) reordered++;
+      }
+    }
+  }
+  assert.ok(reordered > 100, `expected the generated range to exercise reordering, got ${reordered}`);
+});
+
+test('#940: planning hundreds of recordings does not search every order', () => {
+  const bounds = Array.from({ length: 41 }, (_, i) => i * 3000);
+  for (const count of [100, 200, 400]) {
+    let reads = 0;
+    const line = (ms: number, clipIndex?: number): VoiceoverLine => ({ get ms() { reads++; return ms; }, clipIndex });
+    const lines = [line(1900, 1), line(1900, 20), ...Array.from({ length: count }, (_, i) => line(700 + (i * 7919) % 2600))];
+    assert.equal(planVoiceovers(lines, bounds).length, lines.length);
+    assert.ok(reads < 5_000_000, `${count} recordings took ${reads} steps`);
+  }
 });
 
 test('#940: narration keeps the canvas order if every recording can be heard that way', () => {
