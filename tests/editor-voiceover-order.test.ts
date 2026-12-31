@@ -9,7 +9,7 @@ import type { AssetRef, CanvasNode } from '../shared/types.ts';
 import { canvasSources } from '../shared/stitch-sources.ts';
 import { alignSequentialAudioTracks, resolveMediaBinaries } from '../server/media/ffmpeg.ts';
 import { exportProjectZip, importCanvasFromZip } from '../server/projects/archive.ts';
-import { orderIndexedVoiceovers, planVoiceovers, type VoiceoverLine } from '../server/workflows/editor-shots.ts';
+import { orderIndexedVoiceovers, planReplacedCaptions, planVoiceovers, type VoiceoverLine } from '../server/workflows/editor-shots.ts';
 import { createServer } from './fixtures/server.ts';
 import { makeValidPng, makeValidWav } from './fixtures/media.ts';
 
@@ -43,8 +43,12 @@ interface ExportCase {
   /** Name and seconds, in canvas order. O belongs to the first clip and B to the last. */
   voices: Array<[string, number]>;
   starts: Record<string, number>;
+  /** Starts on the storyboard route, where it sorts the dialogue by clip and the editor does not. */
+  storyboard?: Record<string, number>;
   /** Manually timed captions of B, in seconds from the start of its clip. */
   captions?: Array<[number, number]>;
+  /** Manually timed caption of another speaker in the clip of B. */
+  other?: [number, number];
   /** Replacement for all captions, in seconds from the start of the export. */
   replacement?: [number, number];
 }
@@ -71,12 +75,24 @@ const cases: ExportCase[] = [
   { clips: [2, 3], voices: [['Z', 2.6], ['B', 0.8]], starts: { Z: 0, B: 2.6 }, captions: [[0.6, 1.4]] },
   // Replacement subtitles are timed for the canvas order, so the dialogue stays there.
   { clips: [3, 6], voices: [['B', 1.9], ['Z', 4.4]], starts: { B: 3, Z: 4.9 }, replacement: [3, 4.9] },
+  // Captions of two speakers in one clip: the dialogue stays with its own, also when they touch or it is shorter.
+  ...([[1, [0, 1], [2, 3]], [1, [1, 2], [2, 3]], [0.6, [0, 1], [2, 3]], [0.6, [1, 2], [2, 3]]] as Array<[number, [number, number], [number, number]]>)
+    .map(([dialogue, other, own]) => ({
+      clips: [3, 3], voices: [['Z', 3], ['Y', 2], ['B', dialogue]] as Array<[string, number]>, starts: { Z: 0, Y: 3, B: 5 }, captions: [own], other,
+    })),
+  // With replacement subtitles, narration that would be cut fills the time before the dialogue.
+  { clips: [1, 1], voices: [['B', 1], ['Z', 1]], starts: { Z: 0, B: 1 }, replacement: [1, 2] },
+  { clips: [2, 3], voices: [['B', 1.5], ['Z', 1.9], ['Y', 1.4]], starts: { Z: 0, B: 2, Y: 3.5 }, replacement: [2, 3.5] },
+  // Narration that is heard in full stays where the replacement subtitles were timed for it.
+  { clips: [2, 3], voices: [['B', 1.5], ['Y', 1.4], ['Z', 1.9]], starts: { Z: 0, B: 2, Y: 3.5 }, replacement: [2, 3.5] },
+  // The editor plays its recordings in the order of the canvas, although O belongs to an earlier clip than B.
+  { clips: [3, 3], voices: [['B', 1], ['Z', 1], ['O', 0.8]], starts: { B: 3, Z: 4, O: 5 }, storyboard: { O: 0, Z: 3, B: 4 }, replacement: [3, 4] },
 ];
 
-for (const { clips, voices, starts, captions, replacement } of cases) {
+for (const { clips, voices, starts, storyboard, captions, other, replacement } of cases) {
   const total = clips.reduce((sum, sec) => sum + sec, 0);
   const last = clips.length - 1;
-  test(`#940: ZIP export of ${clips.join('s+')}s clips plays ${voices.map(([id, sec]) => `${id} ${sec}s`).join(', ')} ${captions ? `with captions at ${captions.map(cue => cue.join('–')).join(', ')} s` : replacement ? 'with replacement subtitles' : 'in full'}`, async t => {
+  test(`#940: ZIP export of ${clips.join('s+')}s clips plays ${voices.map(([id, sec]) => `${id} ${sec}s`).join(', ')} ${captions ? `with captions at ${captions.map(cue => cue.join('–')).join(', ')} s${other ? ` after another speaker's at ${other.join('–')} s` : ''}` : replacement ? 'with replacement subtitles' : 'in full'}`, async t => {
     const root = await mkdtemp(path.join(os.tmpdir(), 'editor-voice-order-'));
     const server = await createServer({
       projectsDir: path.join(root, 'projects'),
@@ -110,7 +126,12 @@ for (const { clips, voices, starts, captions, replacement } of cases) {
           ...(starts.O === undefined ? [] : [{ id: 'so', index: 1, title: 'O', scene: 'O', visualPrompt: 'O', durationSec: clips[0], dialogue: 'Caption O', videoNodeId: 'clip-0', audioNodeId: 'O' }]),
           {
             id: 'sb', index: last + 1, title: 'B', scene: 'B', visualPrompt: 'B', durationSec: clips[last], dialogue: 'Caption B', videoNodeId: `clip-${last}`, audioNodeId: 'B',
-            ...(captions ? { lines: captions.map(([startSec, endSec]) => ({ startSec, endSec, text: 'Caption B', speakerName: 'B' })) } : {}),
+            ...(captions ? {
+              lines: [
+                ...(other ? [{ startSec: other[0], endSec: other[1], text: 'Caption A', speakerName: 'A' }] : []),
+                ...captions.map(([startSec, endSec]) => ({ startSec, endSec, text: 'Caption B', speakerName: 'B' })),
+              ],
+            } : {}),
           },
         ],
       },
@@ -156,10 +177,11 @@ for (const { clips, voices, starts, captions, replacement } of cases) {
       for (const [from, to] of replacement ? [replacement] : (captions ?? [[0, clips[last] - 0.15]]).map(cue => cue.map(sec => shown + sec))) {
         assert.match(srt, new RegExp(`${time(from)} --> ${time(to)}\\r?\\nCaption B`), route);
       }
+      const expected = route === 'storyboard' ? storyboard ?? starts : starts;
       for (const [id, sec] of voices) {
-        for (const at of [0.05, sec / 2, sec - 0.15].filter(at => starts[id] + at + 0.1 < total)) {
-          const others = Object.keys(starts).filter(other => other !== id && toneAudible(pcm, starts[id] + at, HZ[other]));
-          assert.ok(toneAudible(pcm, starts[id] + at, HZ[id]), `${route}: ${id} must be audible ${at.toFixed(2)} s after its start at ${starts[id]} s`);
+        for (const at of [0.05, sec / 2, sec - 0.15].filter(at => expected[id] + at + 0.1 < total)) {
+          const others = Object.keys(expected).filter(other => other !== id && toneAudible(pcm, expected[id] + at, HZ[other]));
+          assert.ok(toneAudible(pcm, expected[id] + at, HZ[id]), `${route}: ${id} must be audible ${at.toFixed(2)} s after its start at ${expected[id]} s`);
           assert.deepEqual(others, [], `${route}: no recording may overlap ${id}`);
         }
       }
@@ -282,6 +304,64 @@ test('#940: dialogue never matches its manually timed captions less than in canv
     }
   }
   assert.ok(reordered > 100, `expected the generated range to exercise reordering, got ${reordered}`);
+});
+
+/** Starts in canvas order, with narration in the next free clip. */
+function canvasStarts(order: VoiceoverLine[], bounds: number[]): number[] {
+  let [free, slot] = [0, 0];
+  return order.map(({ ms, clipIndex }) => {
+    const start = Math.max(free, bounds.slice(0, -1)[clipIndex ?? slot] ?? 0);
+    free = start + Math.max(500, ms);
+    slot = clipIndex === undefined ? slot + 1 : Math.max(slot, clipIndex + 1);
+    return start;
+  });
+}
+
+test('#940: dialogue that fits its manually timed caption never moves to that of another speaker', () => {
+  let fitting = 0;
+  const bounds = [0, 3000, 7000];
+  for (const cues of [[[0, 1000], [2000, 3000]], [[1000, 2000], [2000, 3000]], [[0, 1200], [1200, 2200], [2600, 3600]]] as Array<Array<[number, number]>>) {
+    for (const dialogue of [500, 700, 1000]) for (let first = 500; first <= 3500; first += 250) for (let second = 500; second <= 3500; second += 250) {
+      const bound: VoiceoverLine = { ms: dialogue, clipIndex: 1, cues };
+      for (const order of [[{ ms: first }, { ms: second }, bound], [{ ms: first + second }, bound], [{ ms: first }, bound, { ms: second }]] as VoiceoverLine[][]) {
+        const before = canvasStarts(order, bounds)[order.indexOf(bound)] - bounds[1];
+        const own = cues.find(([from, to]) => from <= before && before + dialogue <= to);
+        if (!own) continue;
+        fitting++;
+        const start = planVoiceovers(order, bounds).find(([line]) => line === bound)![1] - bounds[1];
+        assert.ok(start >= own[0] && start + dialogue <= own[1], JSON.stringify({ order, before, start }));
+      }
+    }
+  }
+  assert.ok(fitting > 100, `expected the generated range to have many such cases, got ${fitting}`);
+});
+
+test('#940: with replacement subtitles only cut recordings move, and they fill the time before the dialogue', () => {
+  let filled = 0;
+  for (const bounds of [[0, 2000, 5000], [0, 3000, 5000], [0, 1000, 4000, 6000]]) {
+    const end = bounds.at(-1)!;
+    for (let clipIndex = 1; clipIndex < bounds.length - 1; clipIndex++) for (const dialogue of [600, 1000, 1900]) {
+      for (let narration = 500; narration <= 3000; narration += 100) for (const extra of [0, 700, 1500]) {
+        const bound: VoiceoverLine = { ms: dialogue, clipIndex };
+        const order: VoiceoverLine[] = [bound, ...(extra ? [{ ms: extra }] : []), { ms: narration }];
+        const starts = canvasStarts(order, bounds);
+        const plan = planReplacedCaptions(order, bounds);
+        const cut = order.filter((line, i) => starts[i] + line.ms > end);
+        const label = JSON.stringify({ bounds, order, starts, plan });
+        if (!cut.length) {
+          assert.equal(plan, undefined, label);
+          continue;
+        }
+        const planned = new Map(plan ?? order.map((line, i) => [line, starts[i]]));
+        if (starts[0] + dialogue <= end) assert.equal(planned.get(bound), starts[0], label);
+        if (cut.length > 1 || cut[0] === bound || cut[0].ms > bounds[clipIndex]) continue;
+        filled++;
+        assert.ok(planned.get(cut[0])! + cut[0].ms <= bounds[clipIndex], label);
+        for (const [i, line] of order.entries()) if (line !== cut[0]) assert.equal(planned.get(line), starts[i], label);
+      }
+    }
+  }
+  assert.ok(filled > 100, `expected the generated range to have many such cases, got ${filled}`);
 });
 
 test('#940: planning hundreds of recordings does not search every order', () => {

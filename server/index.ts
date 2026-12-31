@@ -1816,7 +1816,7 @@ export async function createServer(
         }
         signal?.throwIfAborted();
         absAudios = await ffmpegMedia.alignSequentialAudioTracks(
-          absClips, await orderIndexedVoiceovers(rawAudios, absClips, signal, effectiveKeepClipAudio, replacesCaptions ? null : shots), signal, effectiveKeepClipAudio,
+          absClips, await orderIndexedVoiceovers(rawAudios, absClips, signal, effectiveKeepClipAudio, replacesCaptions ? 'by-clip' : shots), signal, effectiveKeepClipAudio,
         );
       }
 
