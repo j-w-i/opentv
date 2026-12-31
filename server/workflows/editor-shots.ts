@@ -231,16 +231,20 @@ const SEARCH_WORK = 100_000;
  * Start of each recording, in playing order. `lines` is the canvas order. It stays unless `mayReplace` allows
  * a better way to interleave standalone narration with the dialogue, which is then sorted by clip.
  */
-export function planVoiceovers<T extends VoiceoverLine>(lines: T[], bounds: number[]): Array<[T, number]> {
+export function planVoiceovers<T extends VoiceoverLine>(lines: T[], bounds: number[]): Array<Placed<T>> {
   const { lines: played } = playInOrder(lines, bounds, false);
   const source = new Map(lines.map((line): [VoiceoverLine, T] => {
     const { start, lost } = played.get(line)!;
     return [line.cues ? { ms: line.ms, clipIndex: line.clipIndex, cues: ownCues(line, start, lost, bounds) } : line, line];
   }));
-  return searchPlan([...source.keys()], bounds).map(([line, start]) => [source.get(line)!, start]);
+  const plan = fillGaps(searchPlan([...source.keys()], bounds), bounds);
+  return plan.map(([line, ...rest]): Placed<T> => [source.get(line)!, ...rest]);
 }
 
-/** Moves narration that is still cut into the longest unused time, as far as it fits there. Dialogue waits for its clip. */
+/**
+ * Moves recordings of which less than 500 ms would play into the longest unused time, as far as they fit there.
+ * Dialogue waits for its clip, and with manually timed captions it stays where it is.
+ */
 function fillGaps<T extends VoiceoverLine>(plan: Array<Placed<T>>, bounds: number[]): Array<Placed<T>> {
   const end = bounds.at(-1)!;
   const placed = plan.map(([line, start]): [T, number, number] => [line, start, Math.min(line.ms, Math.max(0, end - start))]);
@@ -248,7 +252,8 @@ function fillGaps<T extends VoiceoverLine>(plan: Array<Placed<T>>, bounds: numbe
     changed = false;
     for (const entry of placed) {
       const [line, , plays] = entry;
-      if (line.ms - plays <= 50) continue;
+      const audible = Math.min(500, line.ms - 50);
+      if (plays >= audible || line.cues) continue;
       let free = line.clipIndex === undefined ? 0 : bounds[line.clipIndex];
       let best: [number, number] = [0, 0];
       const others = placed.filter(other => other !== entry && other[2] > 0).sort((a, b) => a[1] - b[1]);
@@ -257,12 +262,12 @@ function fillGaps<T extends VoiceoverLine>(plan: Array<Placed<T>>, bounds: numbe
         free = Math.max(free, stop);
       }
       const fits = Math.min(line.ms, best[1]);
-      if (fits - plays <= 50 || fits < Math.min(500, line.ms - 50)) continue;
+      if (fits < audible) continue;
       entry.splice(1, 2, best[0], fits);
       changed = true;
     }
   }
-  return placed.map(([line, start, plays]) => plays < Math.min(line.ms, end - start) ? [line, start, plays] : [line, start]);
+  return placed.sort(([, a], [, b]) => a - b).map(([line, start, plays]) => plays < Math.min(line.ms, end - start) ? [line, start, plays] : [line, start]);
 }
 
 /**
@@ -401,7 +406,7 @@ export async function orderIndexedVoiceovers<
       });
     }
     signal?.throwIfAborted();
-    const plan: Array<Placed<typeof lines[number]>> | undefined = shots ? planVoiceovers(lines, cuts) : planReplacedCaptions(lines, cuts);
+    const plan = shots ? planVoiceovers(lines, cuts) : planReplacedCaptions(lines, cuts);
     planned = plan?.map(([{ track, ms }, start, plays]) => ({
       ...track, startSec: start / 1000, scheduledEndSec: (start + (plays ?? Math.max(500, ms))) / 1000,
       ...(plays === undefined ? {} : { durationSec: plays / 1000 }),

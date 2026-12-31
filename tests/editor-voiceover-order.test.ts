@@ -70,6 +70,12 @@ const cases: ExportCase[] = [
   { clips: [1, 2, 4], voices: [['O', 1], ['Z', 3.6], ['B', 1.9]], starts: { O: 0, Z: 1, B: 4.6 } },
   // A manually timed caption ends with its recording. Narration that does not fit cannot delay it.
   { clips: [3, 4], voices: [['B', 1.9], ['Z', 4.4]], starts: { B: 3, Z: 4.9 }, captions: [[0, 1.9]] },
+  // Narration that would not be heard at all plays before the dialogue, and stops when that starts.
+  { clips: [1, 1], voices: [['B', 1], ['Z', 1.01]], starts: { Z: 0, B: 1 }, plays: { Z: 1 }, captions: [[0, 1]] },
+  { clips: [1, 1], voices: [['Z', 1.01], ['B', 1]], starts: { Z: 0, B: 1.01 }, captions: [[0, 1]] },
+  { clips: [2, 2], voices: [['B', 2], ['Z', 2.01]], starts: { Z: 0, B: 2 }, plays: { Z: 2 }, captions: [[0, 2]] },
+  { clips: [1, 1], voices: [['B', 1], ['Z', 1.36]], starts: { Z: 0, B: 1 }, plays: { Z: 1 } },
+  { clips: [1, 1], voices: [['Z', 1.36], ['B', 1]], starts: { Z: 0, B: 1.36 } },
   { clips: [3, 6], voices: [['Z', 3.9], ['B', 1.9]], starts: { B: 3, Z: 4.9 }, captions: [[0, 1.9]] },
   // A manually timed caption appears only once the narration ends. The dialogue must not play before it.
   { clips: [3, 6], voices: [['Z', 4.8], ['B', 1]], starts: { Z: 0, B: 4.8 }, captions: [[1.8, 2.8]] },
@@ -298,7 +304,7 @@ test('#940: dialogue never matches its manually timed captions less than in canv
         const bounds = [0, 3000, 7000, 11000];
         const bound: VoiceoverLine = { ms: dialogue, clipIndex: 1, cues };
         const order = ([{ ms: narration }, { ms: extra }] as VoiceoverLine[]).toSpliced(at, 0, bound);
-        const startOf = (plan: Array<[VoiceoverLine, number]>) => plan.find(([line]) => line === bound)![1] - bounds[1];
+        const startOf = (plan: Array<[VoiceoverLine, number, number?]>) => plan.find(([line]) => line === bound)![1] - bounds[1];
         // Canvas order, with narration in the next free clip.
         let [free, slot] = [0, 0];
         const before = order.map((line): [VoiceoverLine, number] => {

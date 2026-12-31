@@ -638,7 +638,7 @@ test('#940 regression: 3s Matroska clip with video starting 1s or 2s late keeps 
 
 for (const { clipDur, standaloneDur } of [{ clipDur: 5, standaloneDur: 6.7 }, { clipDur: 8, standaloneDur: 10.7 }]) {
   for (const boundFirst of [true, false]) {
-    test(`#940 regression: two ${clipDur}s clips keep the canvas order when full-length dialogue and ${standaloneDur}s narration cannot both fit (${boundFirst ? 'bound-first' : 'standalone-first'})`, async t => {
+    test(`#940 regression: two ${clipDur}s clips keep the dialogue where the canvas puts it when full-length dialogue and ${standaloneDur}s narration cannot both fit (${boundFirst ? 'bound-first' : 'standalone-first'})`, async t => {
       const { server, root, seedAsset, stitchCanvas } = await setupRenderFixture(t);
       const { project, canvas } = await server.store.createProject({ name: `Long Final Clip ${clipDur} ${boundFirst}` });
       const clipFile = path.join(root, 'long.mp4');
@@ -681,7 +681,9 @@ for (const { clipDur, standaloneDur } of [{ clipDur: 5, standaloneDur: 6.7 }, { 
 
       assert.ok(srt.includes(`00:00:0${clipDur},000 -->`), `caption B must start at ${clipDur}s, got:\n${srt}`);
       if (boundFirst) {
-        assert.equal(toneAudible(pcm, 0.2, 400), false, 'narration that cannot fit must not displace synchronized dialogue');
+        assert.equal(toneAudible(pcm, 0.2, 400), true, 'narration must fill the time before the dialogue');
+        assert.equal(toneAudible(pcm, clipDur - 0.2, 400), true, 'narration must play until the dialogue starts');
+        assert.equal(toneAudible(pcm, clipDur + 0.05, 400), false, 'narration that cannot fit must not displace synchronized dialogue');
         assert.equal(toneAudible(pcm, clipDur + 0.05, 600), true, 'dialogue must start with its caption');
         assert.equal(toneAudible(pcm, clipDur * 1.5, 600), true, 'dialogue must keep playing through its clip');
         assert.equal(toneAudible(pcm, clipDur * 2 - 0.2, 600), true, 'dialogue must keep its tail');
@@ -729,10 +731,10 @@ test('#940: a schedule never costs dialogue sync or narration that the canvas or
               let free = 0;
               let lost = 0;
               let lostBefore = 0;
-              for (const [line, start] of plan) {
+              for (const [line, start, plays = line.ms] of plan) {
                 assert.ok(start >= free, `recordings overlap: ${label}`);
-                free = start + line.ms;
-                const cut = cutMs(line, start, end);
+                free = start + plays;
+                const cut = line.ms - plays + cutMs({ ms: plays }, start, end);
                 const cutBefore = cutMs(line, before.get(line)!, end);
                 lost += cut;
                 lostBefore += cutBefore;
