@@ -985,6 +985,7 @@ export class WorkflowExecutor {
     model?: ModelDescriptor,
     branch?: BranchPreflight,
     keepClipAudioOverride?: boolean,
+    replacesCaptions = false,
   ): Promise<{
     promptParts: string[];
     shots: EditorShot[];
@@ -1375,7 +1376,7 @@ export class WorkflowExecutor {
       rawAudioTracks.length > 0 && !plannedUpstreamNodeIds && canonicalizeVideoMode(node.data.mode) !== 'reference-to-video'
         ? await ffmpegMedia.alignSequentialAudioTracks(
             clipsForTiming,
-            await orderIndexedVoiceovers(rawAudioTracks, clipsForTiming, signal, effectiveKeepClipAudio, shots),
+            await orderIndexedVoiceovers(rawAudioTracks, clipsForTiming, signal, effectiveKeepClipAudio, replacesCaptions ? null : shots),
             signal,
             effectiveKeepClipAudio,
           )
@@ -1423,6 +1424,7 @@ export class WorkflowExecutor {
     signal?: AbortSignal,
     canAccessProject?: ProjectAccess,
     keepClipAudio?: boolean,
+    replacesCaptions?: boolean,
   ): Promise<{
     editorNode: CanvasNode;
     clips: Array<{ path: string; durationSec?: number }>;
@@ -1449,6 +1451,7 @@ export class WorkflowExecutor {
       undefined,
       undefined,
       keepClipAudio,
+      replacesCaptions,
     );
     if (upstream.unreadyUpstreamVideoNodes.length > 0) {
       const labels = upstream.unreadyUpstreamVideoNodes.map((u) => `「${u.label}」`).join('、');

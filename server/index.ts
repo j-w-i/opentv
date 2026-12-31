@@ -1736,6 +1736,7 @@ export async function createServer(
       const useEditorCaptions = body.burnSubtitles !== false && timeline?.burnSubtitles !== false;
       let subtitleCues: SubtitleCue[] | undefined = body.subtitles;
       let storyboardShots: Parameters<typeof buildEditorSrt>[0] = [];
+      const replacesCaptions = Boolean(resolvedSrt?.trim() || subtitleCues?.length);
 
       const { compareCanvasPosition, matchStitchAssets, resolveStitchShots, stitchSources } = await import('../shared/stitch-sources.ts');
       const plan = stitchSources(canvas, body);
@@ -1768,7 +1769,7 @@ export async function createServer(
         }
       } else if (plan.scope === 'connected') {
         const resolved = await executor.resolveEditorStitchInputs(
-          project, canvas, body.nodeId!, signal, id => canReadProject(c, id), effectiveKeepClipAudio,
+          project, canvas, body.nodeId!, signal, id => canReadProject(c, id), effectiveKeepClipAudio, replacesCaptions,
         );
         editorSettings = editorRenderSettings(resolved.editorNode.data, project.aspectRatio);
         absClips.push(...resolved.clips);
@@ -1815,7 +1816,7 @@ export async function createServer(
         }
         signal?.throwIfAborted();
         absAudios = await ffmpegMedia.alignSequentialAudioTracks(
-          absClips, await orderIndexedVoiceovers(rawAudios, absClips, signal, effectiveKeepClipAudio, shots), signal, effectiveKeepClipAudio,
+          absClips, await orderIndexedVoiceovers(rawAudios, absClips, signal, effectiveKeepClipAudio, replacesCaptions ? null : shots), signal, effectiveKeepClipAudio,
         );
       }
 
