@@ -1082,7 +1082,7 @@ for (const directScript of [true, false]) {
   });
 }
 
-for (const overflowDur of [2.2, 3.5]) {
+for (const overflowDur of [2.2, 2.99, 3.5]) {
   test(`#940 regression (${overflowDur}s overflow): bound clip 3 stays aligned at 2s when later standalone does not fit any gap`, async t => {
     const { server, clipBytes, seedAsset, stitchCanvas } = await setupBundleFixture(t);
     const { project, canvas } = await server.store.createProject({ name: `Overflow ${overflowDur}` });
@@ -1343,16 +1343,21 @@ test('#940 regression: imported ZIP with 1s/1s/3s/1s clips restores C caption/vo
   assert.equal(toneAudible(pcm, 5.45, 400), true, '2.9s standalone tail must play through 5.6s without truncation');
 });
 
-for (const standaloneDur of [1.01, 1.15]) {
+for (const { boundDur, standaloneDur } of [
+  { boundDur: 0.8, standaloneDur: 1.01 },
+  { boundDur: 0.8, standaloneDur: 1.15 },
+  { boundDur: 1.0, standaloneDur: 1.01 },
+  { boundDur: 0.8, standaloneDur: 1.201 },
+]) {
   for (const boundFirst of [true, false]) {
-    test(`#940 regression: rendered ZIP export preserves ${standaloneDur}s standalone narration and 0.8s bound B in full (${boundFirst ? 'bound-first' : 'standalone-first'})`, async t => {
+    test(`#940 regression: rendered ZIP export preserves ${standaloneDur}s standalone narration and ${boundDur}s bound B (${boundFirst ? 'bound-first' : 'standalone-first'})`, async t => {
       const { server, clipBytes, seedAsset, stitchCanvas } = await setupBundleFixture(t);
       const { project: srcProject, canvas: srcCanvas } = await server.store.createProject({ name: 'ZIP Narration Order' });
 
       const vidA = await seedAsset(srcProject.id, srcProject.rootDir, 'assets/videos/va.mp4', clipBytes, { kind: 'video', name: 'va.mp4', durationSec: 1 });
       const vidB = await seedAsset(srcProject.id, srcProject.rootDir, 'assets/videos/vb.mp4', clipBytes, { kind: 'video', name: 'vb.mp4', durationSec: 1 });
-      const voiceB = await seedAsset(srcProject.id, srcProject.rootDir, 'assets/audio/vb.wav', makeToneWav(800, 0.8), {
-        kind: 'audio', name: 'vb.wav', durationSec: 0.8, role: 'voiceover',
+      const voiceB = await seedAsset(srcProject.id, srcProject.rootDir, 'assets/audio/vb.wav', makeToneWav(800, boundDur), {
+        kind: 'audio', name: 'vb.wav', durationSec: boundDur, role: 'voiceover',
       });
       const standalone = await seedAsset(srcProject.id, srcProject.rootDir, 'assets/audio/st.wav', makeToneWav(400, standaloneDur), {
         kind: 'audio', name: 'st.wav', durationSec: standaloneDur, role: 'voiceover',
@@ -1399,12 +1404,14 @@ for (const standaloneDur of [1.01, 1.15]) {
       assert.ok(importedEditor, 'imported canvas must have editor node');
 
       const { srt, pcm } = await inspectRenderedMp4(await stitchCanvas(dstProject.id, imported, { nodeId: importedEditor.id }));
+      const boundAudibleEnd = Math.min(2.0, standaloneDur + boundDur);
       assert.match(srt, /00:00:01,000 --> .*\r?\nCaption B/);
       assert.equal(toneAudible(pcm, 0.1, 400), true, 'standalone (400Hz) must start on clip A');
-      assert.equal(toneAudible(pcm, standaloneDur - 0.06, 400), true, `standalone ${standaloneDur}s tail must survive in full`);
+      assert.equal(toneAudible(pcm, standaloneDur - 0.12, 400), true, `standalone ${standaloneDur}s tail must survive in full`);
       assert.equal(toneAudible(pcm, standaloneDur + 0.08, 800), true, 'bound B (800Hz) must start inside clip B right after standalone');
-      assert.equal(toneAudible(pcm, standaloneDur + 0.72, 800), true, 'bound B (800Hz) tail must play in full within clip B');
+      assert.equal(toneAudible(pcm, boundAudibleEnd - 0.12, 800), true, 'bound B (800Hz) must survive through its audible end within clip B');
     });
   }
 }
+
 

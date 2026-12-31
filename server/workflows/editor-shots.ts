@@ -132,11 +132,15 @@ async function rawVoiceoverDurationSec(filePath: string): Promise<number> {
 interface ScheduleMetrics<T> {
   lb: number;
   lt: number;
+  ls: number;
   bt: number;
   tr: number;
   bm: number;
+  bs: number;
   bd: number;
   pbd: Map<T, number>;
+  pbt: Map<T, number>;
+  pbs: Map<T, number>;
   pbm: Set<T>;
   pk: number;
   st: Map<T, number>;
@@ -150,8 +154,8 @@ function simulateVoiceovers<T extends { clipIndex?: number }>(
   durs: ReadonlyMap<T, number>,
   pack: boolean,
 ): ScheduleMetrics<T> {
-  let vi = 0, cur = 0, lb = 0, lt = 0, bt = 0, tr = 0, bm = 0, bd = 0, pk = 0;
-  const pbd = new Map<T, number>(), pbm = new Set<T>(), st = new Map<T, number>();
+  let vi = 0, cur = 0, lb = 0, lt = 0, ls = 0, bt = 0, tr = 0, bm = 0, bs = 0, bd = 0, pk = 0;
+  const pbd = new Map<T, number>(), pbt = new Map<T, number>(), pbs = new Map<T, number>(), pbm = new Set<T>(), st = new Map<T, number>();
 
   for (let i = 0; i < order.length; i++) {
     const t = order[i];
@@ -176,42 +180,54 @@ function simulateVoiceovers<T extends { clipIndex?: number }>(
     }
 
     st.set(t, Number(s.toFixed(3)));
+    const ae = Math.min(s + d, total);
     if (s >= total - 1e-6) {
       lt++;
       if (t.clipIndex !== undefined) lb++;
     }
+    if (Math.max(0, ae - s) < Math.min(0.5, d) - 1e-6) ls++;
     const ov = Math.round(Math.max(0, s + d - total) * 1000);
     tr += ov;
     if (t.clipIndex !== undefined && ms !== undefined) {
       bt += ov;
+      pbt.set(t, ov);
       const dm = Math.round(Math.max(0, s - ms) * 1000);
       bd += dm;
       pbd.set(t, dm);
       const ce = ends[t.clipIndex];
-      if (ce !== undefined && s >= ce - 1e-6) {
-        bm++;
-        pbm.add(t);
+      if (ce !== undefined) {
+        const capEnd = Math.min(ce, ms + Math.max(0.8, ce - ms - 0.15));
+        const sp = Math.round(Math.max(0, ae - ce) * 1000);
+        bs += sp;
+        pbs.set(t, sp);
+        if (s >= capEnd - 1e-6) {
+          bm++;
+          pbm.add(t);
+        }
       }
     }
     cur = s + Math.max(0.5, d);
     vi = t.clipIndex !== undefined ? Math.max(vi, t.clipIndex + 1) : vi + 1;
   }
-  return { lb, lt, bt, tr, bm, bd, pbd, pbm, pk, st };
+  return { lb, lt, ls, bt, tr, bm, bs, bd, pbd, pbt, pbs, pbm, pk, st };
 }
 
-function isParetoAdmissible<T>(c: ScheduleMetrics<T>, b: ScheduleMetrics<T>): boolean {
-  if (c.lb > b.lb || c.lt > b.lt || c.bt > b.bt || c.tr > b.tr || c.bm > b.bm) return false;
-  const saves = c.lb < b.lb || c.lt < b.lt || c.tr < b.tr;
-  if (!saves && c.bd > b.bd) return false;
+function isParetoAdmissible<T>(c: ScheduleMetrics<T>, b: ScheduleMetrics<T>, durs: ReadonlyMap<T, number>): boolean {
+  if (c.lb > b.lb || c.lt > b.lt || c.ls > b.ls || c.tr > b.tr || c.bm > b.bm || c.bs > b.bs) return false;
+  const rescues = c.lb < b.lb || c.lt < b.lt || c.ls < b.ls;
+  if (!rescues && (c.bt > b.bt || c.bd > b.bd)) return false;
   for (const [t, bd] of b.pbd) {
     if (!b.pbm.has(t) && c.pbm.has(t)) return false;
-    if (!saves && bd === 0 && (c.pbd.get(t) ?? 0) > 0) return false;
+    if ((c.pbs.get(t) ?? 0) > (b.pbs.get(t) ?? 0)) return false;
+    const btDiff = (c.pbt.get(t) ?? 0) - (b.pbt.get(t) ?? 0);
+    if (btDiff > 0 && (!rescues || btDiff > Math.round((durs.get(t) ?? 3) * 350))) return false;
+    if (!rescues && bd === 0 && (c.pbd.get(t) ?? 0) > 0) return false;
   }
   return true;
 }
 
 function compareMetrics<T>(a: ScheduleMetrics<T>, b: ScheduleMetrics<T>): number {
-  return a.lb - b.lb || a.lt - b.lt || a.bt - b.bt || a.tr - b.tr || a.bm - b.bm || a.bd - b.bd || a.pk - b.pk;
+  return a.lb - b.lb || a.lt - b.lt || a.ls - b.ls || a.bm - b.bm || a.bs - b.bs || a.tr - b.tr || a.bt - b.bt || a.bd - b.bd || a.pk - b.pk;
 }
 
 // Sort bound voiceovers by clipIndex; interleave/pack standalone narration when it strictly
@@ -244,7 +260,7 @@ export async function orderIndexedVoiceovers<
   const consider = (ord: readonly T[]) => {
     for (const pack of [false, true]) {
       const m = simulateVoiceovers(ord, tl.starts, tl.ends, tl.totalSec, durs, pack);
-      if (isParetoAdmissible(m, bm) && compareMetrics(m, bestM) < 0) {
+      if (isParetoAdmissible(m, bm, durs) && compareMetrics(m, bestM) < 0) {
         bestM = m;
         best = [...ord];
       }
