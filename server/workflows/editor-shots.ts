@@ -104,13 +104,18 @@ function playInOrder<T extends VoiceoverLine>(order: T[], bounds: number[], pack
   let slot = 0;
   let free = 0;
   let left = order.reduce((sum, line) => sum + line.ms, 0);
-  for (const line of order) {
+  for (const [index, line] of order.entries()) {
     const due = line.clipIndex === undefined ? undefined : bounds[line.clipIndex];
     let start = Math.max(free, due ?? (slot < bounds.length - 1 ? bounds[slot] : free));
-    // Narration normally waits for the next picture. Packing starts it early when the rest would not fit.
-    if (pack && due === undefined && start > free && start + left > end) {
-      start = free;
-      plan.packed++;
+    // Narration normally waits for the next picture. Packing starts it early when the rest would not fit,
+    // or when the wait would hold up the dialogue that follows.
+    if (pack && due === undefined && start > free) {
+      const next = order.findIndex((other, i) => i > index && other.clipIndex !== undefined);
+      const before = order.slice(index, Math.max(next, index)).reduce((sum, { ms }) => sum + Math.max(500, ms), 0);
+      if (start + left > end || (next > 0 && start + before > bounds[order[next].clipIndex!])) {
+        start = free;
+        plan.packed++;
+      }
     }
     const late = start - (due ?? start);
     const lost = Math.min(line.ms, Math.max(0, start + line.ms - end));
@@ -128,8 +133,8 @@ function playInOrder<T extends VoiceoverLine>(order: T[], bounds: number[], pack
 /**
  * Whether `next` may replace the canvas order. Silence and lost sync are both counted in milliseconds:
  * - It never loses more narration in total, and never leaves more recordings mostly (over 60%) unheard.
- * - Bound dialogue is delayed only to save more narration than the delay itself, by at most 500 ms,
- *   and still finishes within its clip and caption.
+ * - Bound dialogue is delayed only to save more narration than the delay itself, and still finishes within
+ *   its clip and caption. The delay is at most 500 ms, unless everything then fits or a recording is rescued.
  * - Only to rescue a recording that is otherwise mostly unheard may dialogue run past its caption, up to
  *   the end of its clip, or any recording give up its tail: at most 35% of it and 500 ms.
  */
@@ -145,7 +150,7 @@ function mayReplace<T extends VoiceoverLine>(next: VoiceoverPlan<T>, base: Voice
     const to = bounds[line.clipIndex! + 1];
     // Captions leave the screen 150 ms before the cut, but stay for at least 800 ms.
     const latest = rescues ? to : Math.min(to, Math.max(from + 800, to - 150));
-    if (late - was.late > 500 || start + line.ms - lost > latest) return false;
+    if (start + line.ms - lost > latest || (late - was.late > 500 && next.lost && !rescues)) return false;
   }
   return next.unheard <= base.unheard && next.lost <= base.lost && (!delay || delay < base.lost - next.lost);
 }
@@ -156,45 +161,80 @@ function mayReplace<T extends VoiceoverLine>(next: VoiceoverPlan<T>, base: Voice
  */
 export function planVoiceovers<T extends VoiceoverLine>(base: T[], bounds: number[]): Array<[T, number]> {
   const current = playInOrder(base, bounds, false);
-  let best = current;
-  let tries = 5000;
-  const consider = (order: T[]) => {
+  const better = (plan: VoiceoverPlan<T>, than: VoiceoverPlan<T>) =>
+    (plan.unheard - than.unheard || plan.lost + plan.late - than.lost - than.late || plan.packed - than.packed) < 0;
+  const improve = (best: VoiceoverPlan<T>, order: T[]) => {
     for (const pack of [false, true]) {
       const plan = playInOrder(order, bounds, pack);
-      if (mayReplace(plan, current, bounds)
-        && (plan.unheard - best.unheard || plan.lost + plan.late - best.lost - best.late || plan.packed - best.packed) < 0) {
-        best = plan;
-      }
+      if (better(plan, best) && mayReplace(plan, current, bounds)) best = plan;
     }
+    return best;
   };
+
+  let best = improve(current, base);
+  let tries = 5000;
   const interleave = (order: T[], a: T[], b: T[]) => {
     if (tries-- < 0) return;
-    if (!a.length || !b.length) return consider([...order, ...a, ...b]);
+    if (!a.length || !b.length) {
+      best = improve(best, [...order, ...a, ...b]);
+      return;
+    }
     interleave([...order, a[0]], a.slice(1), b);
     interleave([...order, b[0]], a, b.slice(1));
   };
-  consider(base);
-  interleave([], base.filter(line => line.clipIndex === undefined), base.filter(line => line.clipIndex !== undefined));
+  const standalone = base.filter(line => line.clipIndex === undefined);
+  const bound = base.filter(line => line.clipIndex !== undefined);
+  interleave([], standalone, bound);
+
+  // Standalone recordings change places only if their own order costs audible narration, or needs much
+  // delay to keep it. Tries every choice of gaps between the dialogue, then single moves and swaps.
+  let placed = best;
+  tries = 5000;
+  const place = (gaps: T[][], next: number) => {
+    if (tries-- < 0) return;
+    if (next === standalone.length) {
+      placed = improve(placed, gaps.flatMap((gap, i) => [...gap, ...bound.slice(i, i + 1)]));
+      return;
+    }
+    for (const i of gaps.keys()) place(gaps.with(i, [...gaps[i], standalone[next]]), next + 1);
+  };
+  const reorder = current.lost > 50 && best.lost + best.late > 50;
+  if (reorder) place(Array.from({ length: bound.length + 1 }, () => []), 0);
+  for (let moved of reorder ? [placed, current] : []) {
+    for (let previous; previous !== moved;) {
+      previous = moved;
+      for (const line of standalone) {
+        const order = [...moved.lines.keys()];
+        const from = order.indexOf(line);
+        for (let at = 0; at < order.length; at++) {
+          moved = improve(moved, order.toSpliced(from, 1).toSpliced(at, 0, line));
+          if (order[at].clipIndex === undefined) moved = improve(moved, order.with(from, order[at]).with(at, line));
+        }
+      }
+    }
+    if (moved.unheard < best.unheard || best.lost - moved.lost > 50 || best.late - moved.late > 500) best = moved;
+  }
   return Array.from(best.lines, ([line, { start }]) => [line, start]);
 }
 
 // Fixes every voiceover start before alignment, so the export plays the schedule chosen here.
 export async function orderIndexedVoiceovers<
   T extends { path: string; role?: string; clipIndex?: number; startSec?: number },
->(tracks: T[], clips: StitchClipInput[], keepClipAudio = true): Promise<T[]> {
+>(tracks: T[], clips: StitchClipInput[], signal?: AbortSignal, keepClipAudio = true): Promise<T[]> {
   const pending = tracks.filter(track => track.role === 'voiceover' && track.startSec === undefined);
   const bound = pending.filter(track => track.clipIndex !== undefined).sort((a, b) => a.clipIndex! - b.clipIndex!);
   if (pending.length < 2 || !bound.length) return tracks;
 
   let planned = pending.map(track => track.clipIndex === undefined ? track : bound.shift()!);
   // Without a measured timeline, keep the canvas order and let alignment place it.
-  const bounds = await clipBounds(clips, probeMedia, keepClipAudio, true);
+  const bounds = await clipBounds(clips, file => probeMedia(file, signal), keepClipAudio, true, signal);
   if (bounds) {
     const lines = await Promise.all(planned.map(async track => {
       // fail-open: like alignment, assume 3 s for a recording that cannot be measured
-      const probe = await probeMedia(track.path).catch(() => undefined);
+      const probe = await probeMedia(track.path, signal).catch(() => undefined);
       return { track, clipIndex: track.clipIndex, ms: Math.round((probe?.durationSec || 3) * 1000) };
     }));
+    signal?.throwIfAborted();
     planned = planVoiceovers(lines, bounds.map(sec => Math.round(sec * 1000))).map(([{ track, ms }, start]) => (
       { ...track, startSec: start / 1000, scheduledEndSec: (start + Math.max(500, ms)) / 1000 }));
   }

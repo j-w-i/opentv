@@ -959,7 +959,7 @@ export async function alignSequentialAudioTracks(
 ): Promise<StitchAudioInput[]> {
   if (tracks.length === 0) return [];
 
-  const clipStartTimes = (await clipBounds(clips, file => probeMedia(file, signal), keepClipAudio))!.slice(0, -1);
+  const clipStartTimes = (await clipBounds(clips, file => probeMedia(file, signal), keepClipAudio, false, signal))!.slice(0, -1);
 
   let voiceoverIdx = 0;
   let nextVoiceoverSec = 0;
@@ -1012,6 +1012,7 @@ export async function alignSequentialAudioTracks(
       }
     } catch {
       // Keep default duration fallback
+      signal?.throwIfAborted();
     }
     nextVoiceoverSec = startSec + Math.max(0.5, audioDur);
     voiceoverIdx =

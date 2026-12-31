@@ -744,11 +744,11 @@ test('#940: a schedule never costs dialogue sync or narration that the canvas or
               const delay = start - before.get(bound)!;
               if (plan.some(([line, at]) => before.get(line) !== at)) changed++;
               if (delay <= 0) continue;
-              assert.ok(delay <= 500, `dialogue delayed ${delay} ms: ${label}`);
               assert.ok(delay < lostBefore - lost, `delay saves too little narration: ${label}`);
               const finish = Math.min(end, start + bound.ms);
               assert.ok(finish <= bounds[clipIndex + 1], `dialogue left its shot: ${label}`);
               if (order.some(line => cutMs(line, before.get(line)!, end) > line.ms * 0.6)) continue;
+              assert.ok(delay <= 500 || !lost, `dialogue delayed ${delay} ms although not everything fits: ${label}`);
               const captionEnd = Math.max(bounds[clipIndex] + 800, bounds[clipIndex + 1] - 150);
               assert.ok(finish <= captionEnd, `dialogue outlasted its caption without rescuing a recording: ${label}`);
             }

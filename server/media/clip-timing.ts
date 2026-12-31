@@ -44,10 +44,13 @@ export async function clipBounds(
   probeFn: ProbeFn,
   keepClipAudio?: boolean,
   measuredOnly?: boolean,
+  signal?: AbortSignal,
 ): Promise<number[] | undefined> {
   const bounds = [0];
   for (const [index, clip] of clips.entries()) {
     const seconds = await clipPlaybackSec(clip, probeFn, keepClipAudio, measuredOnly);
+    // A cancelled probe looks like a failed one. Stop instead of measuring the remaining clips.
+    signal?.throwIfAborted();
     if (measuredOnly && !seconds) return undefined;
     bounds.push(bounds[index] + (seconds ?? 5));
   }
