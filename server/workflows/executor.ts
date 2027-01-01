@@ -8,7 +8,7 @@ import { classifyNodeStatusPatch, finishUnstartedJob, retainOrderState, settledI
 import { inputImageMessage, inputImageCode } from '../../shared/content-policy.ts';
 import { imageInputSnapshot, sameImageInputs } from '../../shared/rejected-image.ts';
 import type { ReferenceReview } from '../../shared/video-references.ts';
-import { referencePlan, withReferenceDependencies } from '../../shared/canvas-inputs.ts';
+import { referencePlan, splitImageReferences, withReferenceDependencies } from '../../shared/canvas-inputs.ts';
 import { usesRunway } from '../../shared/runway.ts';
 import { imageAspectRatio } from '../../shared/image-ratios.ts';
 import { imageOrigin, plannedInputPaths, resolveEditInputs, type ImageEditInputs } from './image-inputs.ts';
@@ -976,16 +976,9 @@ export class WorkflowExecutor {
   }
 
   private async collectUpstreamInputs(
-    project: ProjectMetadata,
-    canvas: CanvasDocument,
-    node: CanvasNode,
-    plannedUpstreamNodeIds?: ReadonlySet<string>,
-    canAccessProject?: ProjectAccess,
-    signal?: AbortSignal,
-    model?: ModelDescriptor,
-    branch?: BranchPreflight,
-    keepClipAudioOverride?: boolean,
-    replacesCaptions = false,
+    project: ProjectMetadata, canvas: CanvasDocument, node: CanvasNode,
+    plannedUpstreamNodeIds?: ReadonlySet<string>, canAccessProject?: ProjectAccess,
+    signal?: AbortSignal, model?: ModelDescriptor, branch?: BranchPreflight, keepClipAudioOverride?: boolean, fpsOverride?: number, replacesCaptions = false,
   ): Promise<{
     promptParts: string[];
     shots: EditorShot[];
@@ -1314,13 +1307,7 @@ export class WorkflowExecutor {
       ? omittedEditorVoiceovers(canvas, connectedShots, shots, audioNodeIdToClipIndex)
       : new Set<string>();
 
-    const rawAudioTracks: Array<{
-      path: string;
-      role?: 'voiceover' | 'bgm' | 'sfx';
-      startSec?: number;
-      clipIndex?: number;
-      volume?: number;
-    }> = [];
+    const rawAudioTracks: Array<{ path: string; role?: 'voiceover' | 'bgm' | 'sfx'; startSec?: number; clipIndex?: number; volume?: number }> = [];
     const missingAudios: MediaInputCheckItem[] = [];
     for (const entry of audioAssets) {
       const displayLabel = entry.ref.name?.trim() || path.basename(entry.ref.relativePath);
@@ -1371,15 +1358,10 @@ export class WorkflowExecutor {
       }
     }
 
-    const effectiveKeepClipAudio = keepClipAudioOverride ?? node.data.keepClipAudio ?? true;
+    const timing = { keepClipAudio: keepClipAudioOverride ?? node.data.keepClipAudio, fps: fpsOverride ?? node.data.fps };
     const alignedAudioTracks =
       rawAudioTracks.length > 0 && !plannedUpstreamNodeIds && canonicalizeVideoMode(node.data.mode) !== 'reference-to-video'
-        ? await ffmpegMedia.alignSequentialAudioTracks(
-            clipsForTiming,
-            await orderIndexedVoiceovers(rawAudioTracks, clipsForTiming, signal, effectiveKeepClipAudio, replacesCaptions ? null : shots, false),
-            signal,
-            effectiveKeepClipAudio,
-          )
+        ? await ffmpegMedia.alignSequentialAudioTracks(clipsForTiming, await orderIndexedVoiceovers(rawAudioTracks, clipsForTiming, signal, timing, replacesCaptions ? null : shots, false), signal, timing)
         : rawAudioTracks;
     const audioTracks = [...alignedAudioTracks, ...plannedAudioTracks];
 
@@ -1418,41 +1400,19 @@ export class WorkflowExecutor {
   }
 
   async resolveEditorStitchInputs(
-    project: ProjectMetadata,
-    canvas: CanvasDocument,
-    editorNodeId: string,
-    signal?: AbortSignal,
-    canAccessProject?: ProjectAccess,
-    keepClipAudio?: boolean,
-    replacesCaptions?: boolean,
+    project: ProjectMetadata, canvas: CanvasDocument, editorNodeId: string,
+    signal?: AbortSignal, canAccessProject?: ProjectAccess, keepClipAudioOverride?: boolean, fpsOverride?: number, replacesCaptions?: boolean,
   ): Promise<{
     editorNode: CanvasNode;
     clips: Array<{ path: string; durationSec?: number }>;
-    audioTracks: Array<{
-      path: string;
-      role?: 'voiceover' | 'bgm' | 'sfx';
-      startSec?: number;
-      clipIndex?: number;
-      volume?: number;
-    }>;
+    audioTracks: Array<{ path: string; role?: 'voiceover' | 'bgm' | 'sfx'; startSec?: number; clipIndex?: number; volume?: number }>;
     shots: EditorShot[];
   }> {
     const editorNode = canvas.nodes.find((n) => n.id === editorNodeId);
     if (!editorNode) {
       throw new NodeValidationError(`Node not found: ${editorNodeId}`);
     }
-    const upstream = await this.collectUpstreamInputs(
-      project,
-      canvas,
-      editorNode,
-      undefined,
-      canAccessProject,
-      signal,
-      undefined,
-      undefined,
-      keepClipAudio,
-      replacesCaptions,
-    );
+    const upstream = await this.collectUpstreamInputs(project, canvas, editorNode, undefined, canAccessProject, signal, undefined, undefined, keepClipAudioOverride, fpsOverride, replacesCaptions);
     if (upstream.unreadyUpstreamVideoNodes.length > 0) {
       const labels = upstream.unreadyUpstreamVideoNodes.map((u) => `「${u.label}」`).join('、');
       throw new NodeValidationError(
@@ -1493,15 +1453,14 @@ export class WorkflowExecutor {
     if (node.type === 'image') {
       const imageMode = normalizeImageMode(node.data.mode, node.data.model);
       // Optional lock images must not force an edit model or mask a missing direct input.
-      const direct = new Set(upstream.directImagePaths);
-      const imagePaths = imageMode === 'upscale' && !usesRunway(node.data) ? upstream.directImagePaths : [...direct];
-      const consistencyImagePaths = imageMode === 'upscale' ? [] : upstream.referenceImagePaths.filter(path => !direct.has(path));
+      const refs = splitImageReferences(upstream.directImagePaths, imageMode === 'upscale' ? [] : upstream.referenceImagePaths);
+      const imagePaths = imageMode === 'upscale' && !usesRunway(node.data) ? upstream.directImagePaths : refs.imagePaths;
       return {
         mode: node.data.mode || imageMode,
         hasReferenceImages: imagePaths.length > 0,
         imagePaths,
         ...upstream.editInputs,
-        consistencyImagePaths,
+        consistencyImagePaths: refs.consistencyImagePaths,
         missingImageInput: upstream.missingImageInput,
         aspectRatio: imageAspectRatio(node.data.aspectRatio, project.aspectRatio),
       };
@@ -2760,16 +2719,9 @@ export class WorkflowExecutor {
 
         const adaptation = effectiveNode.id === 'adapt-editor';
         const sourceProbes = new Map<string, MediaProbeResult>();
-        const subtitlesSrt =
-          upstream.shots.length > 0
-            ? await buildEditorSrt(
-                upstream.shots,
-                clips,
-                controller.signal,
-                sourceProbes,
-                effectiveNode.data.keepClipAudio ?? true,
-              )
-            : undefined;
+        const subtitlesSrt = upstream.shots.length > 0
+          ? await buildEditorSrt(upstream.shots, clips, controller.signal, sourceProbes, { keepClipAudio: effectiveNode.data.keepClipAudio ?? true, fps: settings.fps })
+          : undefined;
 
         const stitched = await ffmpegMedia.stitchClips({
           signal: controller.signal,

@@ -1738,7 +1738,7 @@ export async function createServer(
       let storyboardShots: Parameters<typeof buildEditorSrt>[0] = [];
       const replacesCaptions = Boolean(resolvedSrt?.trim() || subtitleCues?.length);
 
-      const { compareCanvasPosition, matchStitchAssets, resolveStitchShots, stitchSources } = await import('../shared/stitch-sources.ts');
+      const { compareCanvasPosition, matchStitchAssets, orderStitchAudioTracks, resolveStitchShots, stitchSources } = await import('../shared/stitch-sources.ts');
       const plan = stitchSources(canvas, body);
       if (plan.blocked) {
         const names = plan.scope === 'connected' ? plan.missingNodes.map(n => n.data.label || n.id) : [];
@@ -1768,17 +1768,14 @@ export async function createServer(
           resolvedSrt = buildSrtFromCues(subtitleCues);
         }
       } else if (plan.scope === 'connected') {
-        const resolved = await executor.resolveEditorStitchInputs(
-          project, canvas, body.nodeId!, signal, id => canReadProject(c, id), effectiveKeepClipAudio, replacesCaptions,
-        );
+        const resolved = await executor.resolveEditorStitchInputs(project, canvas, body.nodeId!, signal, id => canReadProject(c, id), effectiveKeepClipAudio, timeline?.fps ?? body.fps, replacesCaptions);
         editorSettings = editorRenderSettings(resolved.editorNode.data, project.aspectRatio);
         absClips.push(...resolved.clips);
         const explicitEmptyAudio = Array.isArray(body.audioPaths) && body.audioPaths.length === 0;
         absAudios = explicitEmptyAudio ? [] : resolved.audioTracks;
         // Explicit subtitle inputs (including an empty list) replace automatic editor captions.
-        if (useEditorCaptions && body.generateSrt !== false
-          && resolvedSrt === undefined && subtitleCues === undefined && resolved.shots.length) {
-          resolvedSrt = await buildEditorSrt(resolved.shots, absClips, signal, sourceProbes, effectiveKeepClipAudio);
+        if (useEditorCaptions && body.generateSrt !== false && resolvedSrt === undefined && subtitleCues === undefined && resolved.shots.length) {
+          resolvedSrt = await buildEditorSrt(resolved.shots, absClips, signal, sourceProbes, { keepClipAudio: effectiveKeepClipAudio, fps: timeline?.fps ?? body.fps ?? editorSettings.fps });
         }
       } else {
         const clipRelPaths = plan.paths;
@@ -1801,23 +1798,28 @@ export async function createServer(
           absClips.push({ path: abs });
         }
 
-        const rawAudios: StitchAudioInput[] = [];
+        const rawAudios: Array<StitchAudioInput & { overflowOrder?: number }> = [];
         for (const entry of audioSources) {
-          const { role, clipIndex, omitted } = audioTrack(entry.node, entry.asset);
+          const { role, clipIndex, omitted, overflowOrder } = audioTrack(entry.node, entry.asset);
           if (omitted && !Array.isArray(body.audioPaths)) continue;
-          const abs = !options.canAccessProject && path.isAbsolute(entry.path)
-            ? entry.path
-            : await resolveStitchAsset(() => store.resolveAssetAbsolutePath(projectId, entry.path));
-          rawAudios.push({
-            path: abs, role,
-            ...(clipIndex !== undefined ? { clipIndex } : {}),
-            volume: role === 'bgm' ? 0.25 : 1.0,
-          });
+          const abs = !options.canAccessProject && path.isAbsolute(entry.path) ? entry.path : await resolveStitchAsset(() => store.resolveAssetAbsolutePath(projectId, entry.path));
+          rawAudios.push({ path: abs, role, volume: role === 'bgm' ? 0.25 : 1.0, ...(clipIndex !== undefined ? { clipIndex } : {}), ...(overflowOrder !== undefined ? { overflowOrder } : {}) });
         }
         signal?.throwIfAborted();
-        absAudios = await ffmpegMedia.alignSequentialAudioTracks(
-          absClips, await orderIndexedVoiceovers(rawAudios, absClips, signal, effectiveKeepClipAudio, replacesCaptions ? null : shots), signal, effectiveKeepClipAudio,
-        );
+        // Scripted dialogue without a clip follows the bound dialogue. Without any, the editor's schedule applies here, too.
+        const timing = { keepClipAudio: effectiveKeepClipAudio, fps: timeline?.fps ?? body.fps ?? 24 };
+        const orderedAudios = !rawAudios.some(track => track.overflowOrder !== undefined)
+          ? await orderIndexedVoiceovers(rawAudios, absClips, signal, timing, replacesCaptions ? null : shots)
+          : orderStitchAudioTracks(rawAudios).map(({ path: p, role, clipIndex, preferredClipIndex, fitBeforeClipIndex, packBeforeNextClip, packIfTruncated, allowEarlierGap, standalone, origIndex, volume }): StitchAudioInput => ({
+          path: p, role, volume,
+          ...(clipIndex !== undefined ? { clipIndex } : {}),
+          ...(preferredClipIndex !== undefined ? { preferredClipIndex } : {}),
+          ...(fitBeforeClipIndex !== undefined ? { fitBeforeClipIndex } : {}),
+          ...(packBeforeNextClip ? { packBeforeNextClip } : {}),
+          ...(packIfTruncated ? { packIfTruncated } : {}),
+          ...(allowEarlierGap ? { allowEarlierGap } : {}), ...(standalone ? { standalone } : {}), ...(origIndex !== undefined ? { origIndex } : {}),
+        }));
+        absAudios = await ffmpegMedia.alignSequentialAudioTracks(absClips, orderedAudios, signal, timing);
       }
 
       signal?.throwIfAborted();
@@ -1846,12 +1848,8 @@ export async function createServer(
       const newVideo = inVideoDir && !existsSync(absOutputPath);
       const newSidecar = inVideoDir && !existsSync(sidecarPath);
 
-      if (!resolvedSrt && subtitleCues?.length) {
-        resolvedSrt = buildSrtFromCues(subtitleCues);
-      }
-      if (!resolvedSrt && storyboardShots.length) {
-        resolvedSrt = await buildEditorSrt(storyboardShots, absClips, signal, sourceProbes, effectiveKeepClipAudio);
-      }
+      if (!resolvedSrt && subtitleCues?.length) resolvedSrt = buildSrtFromCues(subtitleCues);
+      if (!resolvedSrt && storyboardShots.length) resolvedSrt = await buildEditorSrt(storyboardShots, absClips, signal, sourceProbes, { keepClipAudio: effectiveKeepClipAudio, fps: effectiveFps });
 
       const jobId = submittedId ?? `stitch-${randomUUID()}`;
       const startedAt = new Date().toISOString();
@@ -3293,7 +3291,7 @@ export async function createServer(
           : await probeStdio(result.transportConfig as any)
         : null;
       if (!result.dryRun) {
-        verificationFailures.record(result, verification);
+        verificationFailures.record({ ...result, launcherOnly: Boolean(body.launcherOnly) }, verification);
         if (!body.launcherOnly && verification?.ok !== false) {
           failedMcpHosts = failedMcpHosts.filter(host => host !== result.host);
         }

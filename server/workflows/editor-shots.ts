@@ -1,6 +1,5 @@
 import type { CanvasDocument, ScriptShot } from '../../shared/types.ts';
-import { clipBounds } from '../media/clip-timing.ts';
-import { probeMedia, type StitchClipInput } from '../media/ffmpeg.ts';
+import { clipBounds, probeMedia, type StitchClipInput } from '../media/ffmpeg.ts';
 
 // Empty slots advance subtitle timing through clips without a corresponding shot.
 export type EditorShot = Partial<ScriptShot>;
@@ -424,7 +423,8 @@ function manualCues(shot: EditorShot | undefined, clipMs: number): Array<[number
 export async function orderIndexedVoiceovers<
   T extends { path: string; role?: string; clipIndex?: number; startSec?: number; durationSec?: number },
 >(
-  tracks: T[], clips: StitchClipInput[], signal?: AbortSignal, keepClipAudio = true, shots: EditorShot[] | null = [], byClip = true,
+  tracks: T[], clips: StitchClipInput[], signal?: AbortSignal,
+  timing?: { keepClipAudio?: boolean; fps?: number }, shots: EditorShot[] | null = [], byClip = true,
 ): Promise<T[]> {
   const pending = tracks.filter(track => track.role === 'voiceover' && track.startSec === undefined);
   const bound = pending.filter(track => track.clipIndex !== undefined);
@@ -433,7 +433,7 @@ export async function orderIndexedVoiceovers<
   if (byClip) bound.sort((a, b) => a.clipIndex! - b.clipIndex!);
   let planned = pending.map(track => track.clipIndex === undefined ? track : bound.shift()!);
   // Without a measured timeline, keep the canvas order and let alignment place it.
-  const bounds = await clipBounds(clips, file => probeMedia(file, signal), keepClipAudio, true, signal);
+  const bounds = await clipBounds(clips, signal, timing, true);
   if (bounds) {
     const cuts = bounds.map(sec => Math.round(sec * 1000));
     const lines: Array<VoiceoverLine & { track: T }> = [];

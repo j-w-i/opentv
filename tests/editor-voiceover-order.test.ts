@@ -47,6 +47,8 @@ interface ExportCase {
   storyboard?: Record<string, number>;
   /** Seconds of a recording that play if there is no time for all of it. */
   plays?: Record<string, number>;
+  /** Recording of a scripted shot without a clip. */
+  overflow?: string;
   /** Manually timed captions of B, in seconds from the start of its clip. */
   captions?: Array<[number, number]>;
   /** Manually timed caption of O. */
@@ -110,6 +112,10 @@ const cases: ExportCase[] = [
   // There, B plays in its own caption. Moving O to its clip must not put B in the caption of the other speaker.
   { clips: [3, 3], voices: [['B', 0.8], ['Z', 1], ['O', 0.8]], starts: { O: 0, B: 3, Z: 3.8 }, storyboard: { O: 0, Z: 3, B: 4 }, captions: [[0, 0.8]], other: [1, 2] },
   { clips: [3, 3], voices: [['B', 0.8], ['Z', 2], ['O', 0.8]], starts: { O: 0, B: 3, Z: 3.8 }, storyboard: { O: 0, Z: 3, B: 5 }, captions: [[0, 0.8]], other: [2, 3] },
+  // Scripted dialogue without a clip follows the dialogue that has one.
+  ...[['B', 'X', 'O'], ['X', 'B', 'O'], ['O', 'B', 'X']].map(order => ({
+    clips: [3, 3], voices: order.map((id): [string, number] => [id, { O: 2, B: 1.5, X: 1.2 }[id]!]), starts: { O: 0, B: 3, X: 4.5 }, overflow: 'X',
+  })),
   // An opening line that is longer than its clip plays there, too. It gives up only its overrun, or delays B by it.
   ...[5, 5.01, 5.1].map(opening => ({
     clips: [5, 5], voices: [['B', 4.4], ['O', opening]] as Array<[string, number]>, starts: { O: 0, B: 5 }, storyboard: { O: 0, B: opening }, plays: { O: 5 },
@@ -117,7 +123,7 @@ const cases: ExportCase[] = [
   })),
 ];
 
-for (const { clips, voices, starts, storyboard, plays, captions, opening, other, replacement } of cases) {
+for (const { clips, voices, starts, storyboard, plays, captions, opening, other, overflow, replacement } of cases) {
   const total = clips.reduce((sum, sec) => sum + sec, 0);
   const last = clips.length - 1;
   test(`#940: ZIP export of ${clips.join('s+')}s clips plays ${voices.map(([id, sec]) => `${id} ${sec}s`).join(', ')} ${captions ? `with captions at ${captions.map(cue => cue.join('–')).join(', ')} s${other ? ` and another speaker's at ${other.join('–')} s` : ''}` : replacement ? 'with replacement subtitles' : 'in full'}`, async t => {
@@ -162,6 +168,7 @@ for (const { clips, voices, starts, storyboard, plays, captions, opening, other,
               ],
             } : {}),
           },
+          ...(overflow ? [{ id: 'sx', index: last + 2, title: overflow, scene: overflow, visualPrompt: overflow, durationSec: 1, dialogue: `Caption ${overflow}`, audioNodeId: overflow }] : []),
         ],
       },
     }];
