@@ -1,5 +1,7 @@
+import type { StitchOrderableAudioTrack } from '../../shared/stitch-sources.ts';
 import type { CanvasDocument, ScriptShot } from '../../shared/types.ts';
-import { clipBounds, probeMedia, type StitchClipInput } from '../media/ffmpeg.ts';
+import { clipBounds } from '../media/clip-timing.ts';
+import { probeMedia, type StitchClipInput } from '../media/ffmpeg.ts';
 
 // Empty slots advance subtitle timing through clips without a corresponding shot.
 export type EditorShot = Partial<ScriptShot>;
@@ -433,7 +435,7 @@ export async function orderIndexedVoiceovers<
   if (byClip) bound.sort((a, b) => a.clipIndex! - b.clipIndex!);
   let planned = pending.map(track => track.clipIndex === undefined ? track : bound.shift()!);
   // Without a measured timeline, keep the canvas order and let alignment place it.
-  const bounds = await clipBounds(clips, signal, timing, true);
+  const bounds = await clipBounds(clips, file => probeMedia(file, signal), signal, timing, true);
   if (bounds) {
     const cuts = bounds.map(sec => Math.round(sec * 1000));
     const lines: Array<VoiceoverLine & { track: T }> = [];
@@ -456,4 +458,13 @@ export async function orderIndexedVoiceovers<
     })) ?? planned;
   }
   return tracks.map(track => pending.includes(track) ? planned.shift()! : track);
+}
+
+/** Scripted dialogue without a clip follows the dialogue that has one. Without any, the editor's schedule applies. */
+export async function orderStoryboardAudio<T extends StitchOrderableAudioTrack & { path: string; startSec?: number; durationSec?: number }>(
+  tracks: T[], clips: StitchClipInput[], signal?: AbortSignal, timing?: { keepClipAudio?: boolean; fps?: number }, shots?: EditorShot[] | null,
+): Promise<T[]> {
+  if (!tracks.some(track => track.overflowOrder !== undefined)) return orderIndexedVoiceovers(tracks, clips, signal, timing, shots);
+  const { orderStitchAudioTracks } = await import('../../shared/stitch-sources.ts');
+  return orderStitchAudioTracks(tracks);
 }
