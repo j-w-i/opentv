@@ -243,23 +243,11 @@ export function planVoiceovers<T extends VoiceoverLine>(lines: T[], bounds: numb
 }
 
 /**
- * The best order in which recordings follow each other, or all dialogue with its clip or caption and cut where the
- * next begins. The latter helps if a recording that overruns its clip, or plays far from it, leaves no time for others.
+ * The best order in which recordings follow each other, or all dialogue sorted by clip or caption. The latter helps
+ * if a recording that overruns its clip, or plays far from it, leaves no time for others.
  */
 function placeLines<T extends VoiceoverLine>(lines: T[], bounds: number[], fixed?: Map<T, number>): Array<Placed<T>> {
   const end = bounds.at(-1)!;
-  const inOrder = fillGaps(searchPlan(lines, bounds, fixed), bounds, fixed);
-  const dialogue = lines.filter(line => line.clipIndex !== undefined || fixed?.has(line))
-    .map((line): [T, number] => [line, fixed?.get(line) ?? dueAt(line, bounds)]).sort(([, a], [, b]) => a - b);
-  let free = 0;
-  const synced = dialogue.map(([line, due], i): Placed<T> => {
-    const start = Math.max(free, due);
-    const next = dialogue.slice(i + 1).find(([, at]) => at > start)?.[1] ?? end;
-    const plays = Math.min(line.ms, Math.max(0, next - start));
-    free = start + plays;
-    return [line, start, plays];
-  });
-  const home = fillGaps([...synced, ...lines.filter(line => !dialogue.some(([other]) => other === line)).map((line): Placed<T> => [line, end])], bounds, fixed);
   const measure = (plan: Array<Placed<T>>) => {
     const played = new Map(plan.map(([line, start, plays = line.ms]) => {
       const lost = line.ms - Math.min(plays, Math.max(0, end - start));
@@ -267,24 +255,75 @@ function placeLines<T extends VoiceoverLine>(lines: T[], bounds: number[], fixed
     }));
     const all = [...played];
     return {
+      plan,
       played,
       unheard: all.filter(([line, { lost }]) => lost > line.ms * 0.6).length,
+      silent: all.filter(([line, { lost }]) => line.clipIndex !== undefined && lost > line.ms * 0.6).length,
       lost: all.reduce((sum, [, { lost }]) => sum + lost, 0),
+      narration: all.reduce((sum, [line, { lost }]) => sum + (line.clipIndex === undefined ? lost : 0), 0),
       late: all.reduce((sum, [, { late }]) => sum + late, 0),
       whole: plan.every(([line, start, plays = line.ms]) => !played.get(line)!.late || start + plays <= captionEnd(line, bounds)),
     };
   };
-  const was = measure(inOrder);
-  const now = measure(home);
-  const rescues = now.unheard < was.unheard;
-  const allowed = [...now.played].every(([line, { lost, late, off }]) => {
-    const before = was.played.get(line)!;
-    // To rescue a recording, dialogue that starts on time may lose all that runs past its clip.
-    const overrun = line.clipIndex === undefined || late ? 0 : dueAt(line, bounds) + line.ms - bounds[line.clipIndex + 1];
-    return lost - before.lost <= (rescues ? Math.max(50, overrun, Math.min(500, line.ms * 0.35)) : 50) && off <= before.off;
+  const was = measure(fillGaps(searchPlan(lines, bounds, fixed), bounds, fixed));
+  if (was.lost <= 50 && was.whole) return was.plan;
+  let best = was;
+  for (const wait of ['never', 'in clip', 'any', 'captioned in clip', 'captioned'] as const) {
+    const now = measure(sortByClip(lines, bounds, wait, fixed));
+    const rescues = now.unheard < was.unheard;
+    const allowed = [...now.played].every(([line, { lost, late, off }]) => {
+      const before = was.played.get(line)!;
+      // To rescue a recording, dialogue that starts on time may lose all that runs past its clip.
+      const overrun = line.clipIndex === undefined || late ? 0 : dueAt(line, bounds) + line.ms - bounds[line.clipIndex + 1];
+      return lost - before.lost <= (rescues ? Math.max(50, overrun, Math.min(500, line.ms * 0.35)) : 50) && (off <= before.off || (wait.startsWith('captioned') && now.unheard < best.unheard));
+    });
+    // Only dialogue may lose more in total, and only for dialogue that would be silent.
+    const more = now.silent < was.silent && now.narration <= was.narration ? 1000 : 0;
+    if (!allowed || now.unheard > best.unheard || now.lost - was.lost > more) continue;
+    const nearer = best.lost + best.late - now.lost - now.late;
+    if (now.unheard < best.unheard || nearer > 50 || (nearer >= 0 && best.lost - now.lost > 50)) best = now;
+  }
+  return best.plan;
+}
+
+type Wait = 'never' | 'in clip' | 'any' | 'captioned in clip' | 'captioned';
+
+/**
+ * Plays dialogue with its clip or caption, and cuts what overruns where the next begins. That one may `wait` as long
+ * as it and all later dialogue still play in full, or also end in their clips, and with manually timed captions only
+ * if they are `captioned`.
+ */
+function sortByClip<T extends VoiceoverLine>(lines: T[], bounds: number[], wait: Wait, fixed?: Map<T, number>): Array<Placed<T>> {
+  const end = bounds.at(-1)!;
+  const stays = (line: T) => line.clipIndex !== undefined || Boolean(fixed?.has(line));
+  const due = (line: T) => fixed?.get(line) ?? dueAt(line, bounds);
+  const dialogue = lines.filter(stays).sort((a, b) => due(a) - due(b));
+  const latest = new Map<T, number>();
+  let next = end;
+  for (const line of dialogue.toReversed()) {
+    const stop = wait.endsWith('in clip') && line.clipIndex !== undefined ? Math.min(next, bounds[line.clipIndex + 1]) : next;
+    const stuck = wait === 'never' || fixed?.has(line) || (line.cues && !wait.startsWith('captioned'));
+    next = stuck ? due(line) : Math.max(due(line), stop - line.ms);
+    latest.set(line, next);
+  }
+  let free = 0;
+  const placed = dialogue.map((line, i): Placed<T> => {
+    const start = Math.max(free, due(line));
+    const following = dialogue.slice(i + 1).find(other => latest.get(other)! > start);
+    const plays = Math.min(line.ms, Math.max(0, (following ? latest.get(following)! : end) - start));
+    free = start + plays;
+    return [line, start, plays];
   });
-  if ((was.lost <= 50 && was.whole) || now.unheard > was.unheard || now.lost > was.lost) return inOrder;
-  return allowed && was.lost + was.late - now.lost - now.late > 50 ? home : inOrder;
+  const narration = lines.filter(line => !stays(line)).map((line): Placed<T> => [line, end]);
+  if (wait === 'never') return fillGaps([...placed, ...narration], bounds, fixed);
+  // Dialogue that waited for a recording which then moved elsewhere returns to its clip before narration plays there.
+  free = 0;
+  const settled = fillGaps(placed, bounds, fixed).map(([line, at, plays = line.ms]): Placed<T> => {
+    const start = at < end ? Math.min(at, Math.max(free, due(line))) : at;
+    free = start + plays;
+    return [line, start, plays];
+  });
+  return fillGaps([...settled, ...narration], bounds, fixed);
 }
 
 /**

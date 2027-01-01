@@ -127,6 +127,9 @@ const cases: ExportCase[] = [
     storyboard: { O: 0, M: sec, B: 5 + sec }, plays: { O: 5 }, ...(captions ? { captions, opening } : {}),
   })),
   { clips: [5, 5, 5], voices: [['M', 5], ['O', 5], ['B', 4]], starts: { O: 0, M: 5, B: 10 }, replacement: [10, 14] },
+  // O gives up only what M and B need to end in their clips, or all that runs past its clip if the captions of M are timed.
+  { clips: [5, 5, 5], voices: [['M', 4.1], ['O', 6], ['B', 0.8]], starts: { O: 0, M: 5.9, B: 10 }, storyboard: { O: 0, M: 6, B: 10.1 }, plays: { O: 5.9 } },
+  { clips: [5, 5, 5], voices: [['M', 4.1], ['O', 6], ['B', 0.8]], starts: { O: 0, M: 5, B: 10 }, storyboard: { O: 0, M: 6, B: 10.1 }, replacement: [10, 10.8], plays: { O: 5 } },
 ];
 
 for (const { clips, voices, starts, storyboard, plays, captions, opening, other, overflow, replacement } of cases) {
@@ -256,6 +259,25 @@ test('#940: dialogue is never silent because dialogue of another clip overruns o
       }
     }
   }
+});
+
+test('#940: an overrun gives up no more than later dialogue needs', () => {
+  const bounds = [0, 5000, 10_000, 15_000];
+  const starts = (ms: number[], cues: boolean) => planVoiceovers([1, 0, 2].map((clipIndex): VoiceoverLine =>
+    ({ ms: ms[clipIndex], clipIndex, ...(cues ? { cues: [[0, Math.min(ms[clipIndex], 5000)]] } : {}) })), bounds)
+    .map(([{ clipIndex, ms: whole }, start, plays = whole]) => [clipIndex, start, plays]);
+  assert.deepEqual(starts([6000, 4100, 800], false), [[0, 0, 5900], [1, 5900, 4100], [2, 10_000, 800]]);
+  assert.deepEqual(starts([6000, 4100, 800], true), [[0, 0, 5000], [1, 5000, 4100], [2, 10_000, 800]]);
+  // Cutting 2 s off the first would cost more than the last has, so the captioned one waits.
+  assert.deepEqual(starts([7000, 3000, 800], true), [[0, 0, 7000], [1, 7000, 3000], [2, 10_000, 800]]);
+});
+
+test('#940: dialogue stays in its clip under replacement subtitles if narration fits elsewhere', () => {
+  const [first, second, ...narration]: VoiceoverLine[] = [{ ms: 269, clipIndex: 0 }, { ms: 719, clipIndex: 1 }, { ms: 1143 }, { ms: 495 }, { ms: 1455 }];
+  const plan = planReplacedCaptions([first, ...narration, second], [0, 4000, 5000, 6000])!;
+  const end = new Map(plan.map(([line, start, plays = line.ms]) => [line, [start, plays]]));
+  assert.deepEqual([end.get(first), end.get(second)], [[0, 269], [4000, 719]]);
+  for (const line of narration) assert.equal(end.get(line)![1], line.ms);
 });
 
 test('#940: recordings that fit around synchronized dialogue are never cut, over generated durations and orders', () => {
