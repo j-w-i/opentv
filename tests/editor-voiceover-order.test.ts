@@ -36,11 +36,11 @@ function toneAudible(pcm: Buffer, startSec: number, hz: number): boolean {
   return Math.hypot(real, imaginary) / 400 > 100;
 }
 
-const HZ: Record<string, number> = { O: 1200, B: 400, X: 600, Y: 800, Z: 1000 };
+const HZ: Record<string, number> = { O: 1200, M: 1400, B: 400, X: 600, Y: 800, Z: 1000 };
 
 interface ExportCase {
   clips: number[];
-  /** Name and seconds, in canvas order. O belongs to the first clip and B to the last. */
+  /** Name and seconds, in canvas order. O belongs to the first clip, M to the second and B to the last. */
   voices: Array<[string, number]>;
   starts: Record<string, number>;
   /** Starts on the storyboard route, where it sorts the dialogue by clip and the editor does not. */
@@ -121,6 +121,12 @@ const cases: ExportCase[] = [
     clips: [5, 5], voices: [['B', 4.4], ['O', opening]] as Array<[string, number]>, starts: { O: 0, B: 5 }, storyboard: { O: 0, B: opening }, plays: { O: 5 },
     captions: [[0, 4.4]] as Array<[number, number]>, opening: [0, 5] as [number, number],
   })),
+  // Played after M, it would leave no time for B. So it returns to its clip, whether or not that lets more of it play.
+  ...([[5.01], [5.01, [[0, 4]], [0, 5]], [5.6]] as Array<[number, Array<[number, number]>?, [number, number]?]>).map(([sec, captions, opening]) => ({
+    clips: [5, 5, 5], voices: [['M', 5], ['O', sec], ['B', 4]] as Array<[string, number]>, starts: { O: 0, M: 5, B: 10 },
+    storyboard: { O: 0, M: sec, B: 5 + sec }, plays: { O: 5 }, ...(captions ? { captions, opening } : {}),
+  })),
+  { clips: [5, 5, 5], voices: [['M', 5], ['O', 5], ['B', 4]], starts: { O: 0, M: 5, B: 10 }, replacement: [10, 14] },
 ];
 
 for (const { clips, voices, starts, storyboard, plays, captions, opening, other, overflow, replacement } of cases) {
@@ -159,6 +165,7 @@ for (const { clips, voices, starts, storyboard, plays, captions, opening, other,
         scriptShots: [
           ...(starts.O === undefined ? [] : [{ id: 'so', index: 1, title: 'O', scene: 'O', visualPrompt: 'O', durationSec: clips[0], dialogue: 'Caption O', videoNodeId: 'clip-0', audioNodeId: 'O',
             ...(opening ? { lines: [{ startSec: opening[0], endSec: opening[1], text: 'Caption O', speakerName: 'O' }] } : {}) }]),
+          ...(starts.M === undefined ? [] : [{ id: 'sm', index: 2, title: 'M', scene: 'M', visualPrompt: 'M', durationSec: clips[1], dialogue: 'Caption M', videoNodeId: 'clip-1', audioNodeId: 'M' }]),
           {
             id: 'sb', index: last + 1, title: 'B', scene: 'B', visualPrompt: 'B', durationSec: clips[last], dialogue: 'Caption B', videoNodeId: `clip-${last}`, audioNodeId: 'B',
             ...(captions ? {
@@ -191,7 +198,7 @@ for (const { clips, voices, starts, storyboard, plays, captions, opening, other,
       editor: { nodeId: imported.nodes.find(node => node.type === 'editor')!.id },
       storyboard: { clipPaths: stitchAll.sources.map(a => a.relativePath), audioPaths: stitchAll.audioAssets.map(a => a.relativePath) },
     };
-    const time = (sec: number) => `00:00:0${sec.toFixed(3).replace('.', ',')}`;
+    const time = (sec: number) => `00:00:${sec.toFixed(3).padStart(6, '0').replace('.', ',')}`;
     // Both supported formats replace the captions on the canvas.
     const formats = replacement ? [
       { subtitles: [{ startSec: replacement[0], endSec: replacement[1], text: 'Caption B' }] },
@@ -230,6 +237,25 @@ test('#940: dialogue that is cut returns to its own clip before narration fills 
   const [opening, next, first, second]: VoiceoverLine[] = [{ ms: 1010, clipIndex: 0 }, { ms: 1200, clipIndex: 1 }, { ms: 1200 }, { ms: 1500 }];
   const plan = planVoiceovers([next, first, second, opening], [0, 1000, 2000, 3000]);
   assert.deepEqual(plan.slice(0, 3), [[opening, 0, 1000], [next, 1000], [first, 2200]]);
+});
+
+test('#940: dialogue is never silent because dialogue of another clip overruns or plays late', () => {
+  const orders = <T>(items: T[]): T[][] => items.length < 2 ? [items]
+    : items.flatMap((item, i) => orders(items.toSpliced(i, 1)).map(rest => [item, ...rest]));
+  for (const clip of [1000, 2000, 5000]) for (const overrun of [0, 10, 40, 60, 100, 400, 600]) for (const manual of [false, true]) {
+    const bounds = [0, clip, 2 * clip, 3 * clip];
+    const lines = [clip + overrun, clip, clip * 0.8].map((ms, clipIndex): VoiceoverLine => ({ ms, clipIndex, ...(manual ? { cues: [[0, Math.min(ms, clip)]] } : {}) }));
+    for (const order of orders(lines)) {
+      for (const plan of [planVoiceovers(order, bounds), planReplacedCaptions(order, bounds) ?? []]) {
+        for (const [line, start, plays = line.ms] of plan) {
+          const label = JSON.stringify({ clip, overrun, manual, order, plan });
+          const heard = Math.min(plays, 3 * clip - start);
+          assert.ok(heard >= line.ms - Math.max(50, overrun), `dialogue was cut: ${label}`);
+          assert.ok(start >= bounds[line.clipIndex!] && start <= bounds[line.clipIndex!] + overrun, `dialogue left its clip: ${label}`);
+        }
+      }
+    }
+  }
 });
 
 test('#940: recordings that fit around synchronized dialogue are never cut, over generated durations and orders', () => {
