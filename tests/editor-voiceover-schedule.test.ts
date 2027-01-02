@@ -748,13 +748,13 @@ test('#940: a schedule never costs dialogue sync or narration that the canvas or
               if (delay <= 0) continue;
               const finish = Math.min(end, start + bound.ms);
               const captionEnd = Math.max(bounds[clipIndex] + 800, bounds[clipIndex + 1] - 150);
-              // The dialogue may wait for as long as it takes if everything is then heard, also within the caption.
-              const whole = lost <= 50 && finish <= captionEnd;
+              // The dialogue may wait for as long as it takes if everything is then heard within its clip.
+              const whole = lost <= 50;
               assert.ok(whole || delay < lostBefore - lost, `delay saves too little narration: ${label}`);
               assert.ok(finish <= bounds[clipIndex + 1], `dialogue left its shot: ${label}`);
               if (order.some(line => cutMs(line, before.get(line)!, end) > line.ms * 0.6)) continue;
               assert.ok(delay <= 500 || lost <= 50, `dialogue delayed ${delay} ms although not everything fits: ${label}`);
-              assert.ok(finish <= captionEnd, `dialogue outlasted its caption without rescuing a recording: ${label}`);
+              assert.ok(lost <= 50 || finish <= captionEnd, `dialogue outlasted its caption without rescuing a recording: ${label}`);
             }
           }
         }

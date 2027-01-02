@@ -310,7 +310,6 @@ function packComplete<T extends VoiceoverLine>(lines: T[], bounds: number[], fix
   const end = bounds.at(-1)!;
   if (lines.reduce((sum, line) => sum + line.ms, 0) > end) return;
   const dialogue = lines.filter(line => line.clipIndex !== undefined || fixed?.has(line));
-  const competing = dialogue.filter(line => line.clipIndex !== undefined).length > 1;
   const due = (line: T) => fixed?.get(line) ?? dueAt(line, bounds);
   dialogue.sort((a, b) => due(a) - due(b));
   const narration = lines.filter(line => line.clipIndex === undefined && !fixed?.has(line));
@@ -325,7 +324,6 @@ function packComplete<T extends VoiceoverLine>(lines: T[], bounds: number[], fix
       const stop = start + line.ms;
       if (fixed?.has(line) && start !== due(line)) return false;
       if (line.clipIndex !== undefined && (stop > bounds[line.clipIndex + 1] || offCue(line, start, 0, bounds))) return false;
-      if (!competing && line.clipIndex !== undefined && start > due(line) && stop > captionEnd(line, bounds)) return false;
       if (stop > end) return false;
       plan.push([line, start]);
       if (fit(stop, next + 1, remaining)) return true;
@@ -589,13 +587,14 @@ export async function orderIndexedVoiceovers<
 ): Promise<T[]> {
   const pending = tracks.filter(track => track.role === 'voiceover' && track.startSec === undefined);
   const bound = pending.filter(track => track.clipIndex !== undefined);
-  if (!bound.length || (pending.length === 1 && bound[0].clipIndex !== clips.length - 1)) return tracks;
+  if (!bound.length) return tracks;
 
   if (byClip) bound.sort((a, b) => a.clipIndex! - b.clipIndex!);
   let planned = pending.map(track => track.clipIndex === undefined ? track : bound.shift()!);
   // Without a measured timeline, keep the canvas order and let alignment place it.
   const bounds = await clipBounds(clips, file => probeMedia(file, signal), signal, timing, true);
   if (bounds) {
+    checkClipIndices(planned.map(({ clipIndex }) => ({ ms: 0, clipIndex })), bounds);
     const cuts = bounds.map(sec => Math.round(sec * 1000));
     const lines: Array<VoiceoverLine & { track: T }> = [];
     for (const track of planned) {
@@ -603,8 +602,12 @@ export async function orderIndexedVoiceovers<
       // fail-open: like alignment, assume 3 s for a recording that cannot be measured
       const probe = await probeMedia(track.path, signal).catch(() => undefined);
       const { clipIndex } = track;
-      if (clipIndex === clips.length - 1 && probe && probe.durationSec > bounds[clipIndex + 1] - bounds[clipIndex] + 0.05) {
-        throw new NodeValidationError('The voiceover is longer than the final clip. Extend the clip or shorten the recording before exporting.');
+      if (clipIndex !== undefined && probe && probe.durationSec > bounds.at(-1)! - bounds[clipIndex] + 0.05) {
+        throw new NodeValidationError(
+          clipIndex === clips.length - 1
+            ? 'The voiceover is longer than the final clip. Extend the clip or shorten the recording before exporting.'
+            : 'The voiceover is longer than the remaining video from its clip. Extend the clips or shorten the recording before exporting.',
+        );
       }
       const cues = clipIndex === undefined ? [] : manualCues(shots?.[clipIndex], cuts[clipIndex + 1] - cuts[clipIndex]);
       lines.push({
@@ -628,9 +631,9 @@ export async function orderStoryboardAudio<T extends StitchOrderableAudioTrack &
   tracks: T[], clips: StitchClipInput[], signal?: AbortSignal, timing?: { keepClipAudio?: boolean; fps?: number }, shots?: EditorShot[] | null,
 ): Promise<T[]> {
   if (!tracks.some(track => track.overflowOrder !== undefined)) return orderIndexedVoiceovers(tracks, clips, signal, timing, shots);
-  // Overflow has its own ordering, but the final dialogue still has to fit.
-  const closing = tracks.filter(track => track.clipIndex === clips.length - 1);
-  if (closing.length) await orderIndexedVoiceovers(closing, clips, signal, timing, shots);
+  // Overflow has its own ordering, but bound dialogue still has to fit in the remaining video.
+  const bound = tracks.filter(track => track.clipIndex !== undefined);
+  if (bound.length) await orderIndexedVoiceovers(bound, clips, signal, timing, shots);
   const { orderStitchAudioTracks } = await import('../../shared/stitch-sources.ts');
   return orderStitchAudioTracks(tracks);
 }

@@ -33,6 +33,14 @@ test('mixed narration fits across canvas orders even when delayed dialogue ends 
   }
 });
 
+test('single bound recording with standalone narration fits in full across both canvas orders', () => {
+  const b: VoiceoverLine = { ms: 2000, clipIndex: 1 };
+  const x: VoiceoverLine = { ms: 4000 };
+  for (const order of [[b, x], [x, b]]) {
+    assert.deepEqual(planVoiceovers(order, [0, 1000, 6000]), [[x, 0], [b, 4000]]);
+  }
+});
+
 test('voiceover planners reject invalid clip indices before calculating timing', () => {
   for (const plan of [planVoiceovers, planReplacedCaptions]) for (const clipIndex of [-1, 1, 2, 0.5, NaN]) {
     assert.throws(() => plan([{ ms: 500, clipIndex }], [0, 1000]), /clip index/i);
@@ -88,6 +96,9 @@ interface ExportCase {
 const cases: ExportCase[] = [
   { clips: [5, 1], voices: [['B', 4]], starts: {}, conflict: true, direct: true },
   { clips: [5, 1], voices: [['O', 1], ['X', 1], ['B', 4]], starts: { O: 0 }, conflict: true, direct: true },
+  { clips: [5, 1, 1], voices: [['M', 4]], starts: { M: 5 }, conflict: true, direct: true },
+  { clips: [1, 5], voices: [['B', 2], ['X', 4]], starts: { X: 0, B: 4 }, direct: true },
+  { clips: [1, 5], voices: [['X', 4], ['B', 2]], starts: { X: 0, B: 4 }, direct: true },
   { clips: [3, 2, 4], voices: [['O', 1.6], ['M', 1], ['B', 2.4], ['X', 2.6]], starts: { O: 0, M: 3, X: 4, B: 6.6 }, direct: true },
   { clips: [3, 2, 4], voices: [['B', 2.5], ['X', 2.6], ['M', 0.9], ['O', 1.6]], starts: { O: 0, M: 3, X: 3.9, B: 6.5 }, direct: true },
   { clips: [1, 2, 2], voices: [['B', 1], ['M', 1], ['O', 0.8]], starts: { O: 0, M: 1, B: 3 }, captions: [[0, 1]], opening: [0, 0.8], direct: true },
@@ -201,7 +212,7 @@ for (const { clips, voices, starts, storyboard, plays, captions, opening, other,
           ...(starts.O === undefined ? [] : [{ id: 'so', index: 1, title: 'O', scene: 'O', visualPrompt: 'O', durationSec: clips[0], dialogue: 'Caption O', videoNodeId: 'clip-0', audioNodeId: 'O',
             ...(opening ? { lines: [{ startSec: opening[0], endSec: opening[1], text: 'Caption O', speakerName: 'O' }] } : {}) }]),
           ...(starts.M === undefined ? [] : [{ id: 'sm', index: 2, title: 'M', scene: 'M', visualPrompt: 'M', durationSec: clips[1], dialogue: 'Caption M', videoNodeId: 'clip-1', audioNodeId: 'M' }]),
-          {
+          ...(voices.some(([id]) => id === 'B') ? [{
             id: 'sb', index: last + 1, title: 'B', scene: 'B', visualPrompt: 'B', durationSec: clips[last], dialogue: 'Caption B', videoNodeId: `clip-${last}`, audioNodeId: 'B',
             ...(captions ? {
               lines: [
@@ -209,7 +220,7 @@ for (const { clips, voices, starts, storyboard, plays, captions, opening, other,
                 ...captions.map(([startSec, endSec]) => ({ startSec, endSec, text: 'Caption B', speakerName: 'B' })),
               ],
             } : {}),
-          },
+          }] : []),
           ...(overflow ? [{ id: 'sx', index: last + 2, title: overflow, scene: overflow, visualPrompt: overflow, durationSec: 1, dialogue: `Caption ${overflow}`, audioNodeId: overflow }] : []),
         ],
       },
@@ -250,7 +261,7 @@ for (const { clips, voices, starts, storyboard, plays, captions, opening, other,
       const payload = await res.json() as { asset?: AssetRef };
       if (conflict) {
         assert.equal(res.status, 400, route);
-        assert.match(JSON.stringify(payload), /voiceover.*final clip/i);
+        assert.match(JSON.stringify(payload), /voiceover.*(final clip|remaining video)/i);
         assert.equal(payload.asset, undefined);
         if (route === 'direct') {
           const muted = await server.app.request(`/api/projects/${projectId}/canvases/${canvasId}/stitch?wait=1`, {

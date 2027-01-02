@@ -372,7 +372,7 @@ for (const variant of ['voiced-b', 'silent-b'] as const) {
     const vid1 = await seedAsset(project.id, project.rootDir, 'assets/videos/v1.mp4', clipBytes, {
       kind: 'video', name: 'v1.mp4', durationSec: 1,
     });
-    const voiceADuration = variant === 'voiced-b' ? 1.1 : 0.4;
+    const voiceADuration = variant === 'voiced-b' ? 0.9 : 0.4;
     const voiceA = await seedAsset(project.id, project.rootDir, 'assets/audio/voiceA.wav', makeToneWav(400, voiceADuration), {
       kind: 'audio', name: 'voiceA.wav', durationSec: voiceADuration, role: 'voiceover',
     });
