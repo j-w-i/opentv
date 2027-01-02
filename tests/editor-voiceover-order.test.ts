@@ -15,6 +15,30 @@ import { makeValidPng, makeValidWav } from './fixtures/media.ts';
 
 const exec = promisify(execFile);
 
+test('mixed narration fits across canvas orders even when delayed dialogue ends at the cut', () => {
+  for (const [a, b, c] of [[1600, 1000, 2400], [1600, 900, 2500], [1700, 800, 2600]]) {
+    const dialogue = [a, b, c].map((ms, clipIndex) => ({ ms, clipIndex }));
+    for (const order of [dialogue, dialogue.toReversed()]) for (let i = 0; i <= order.length; i++) {
+      const lines: VoiceoverLine[] = [...order];
+      lines.splice(i, 0, { ms: 2600 });
+      let free = 0;
+      const plan = planVoiceovers(lines, [0, 3000, 5000, 9000]);
+      for (const [line, start, plays = line.ms] of plan) {
+        assert.equal(plays, line.ms);
+        assert.ok(start >= free);
+        free = start + plays;
+        assert.ok(free <= [3000, 5000, 9000][line.clipIndex ?? 2], JSON.stringify(plan));
+      }
+    }
+  }
+});
+
+test('voiceover planners reject invalid clip indices before calculating timing', () => {
+  for (const plan of [planVoiceovers, planReplacedCaptions]) for (const clipIndex of [-1, 1, 2, 0.5, NaN]) {
+    assert.throws(() => plan([{ ms: 500, clipIndex }], [0, 1000]), /clip index/i);
+  }
+});
+
 function makeToneWav(hz: number, durationSec: number): Buffer {
   const wav = makeValidWav(durationSec);
   for (let i = 0; i < (wav.length - 44) / 2; i++) {
@@ -39,6 +63,8 @@ function toneAudible(pcm: Buffer, startSec: number, hz: number): boolean {
 const HZ: Record<string, number> = { O: 1200, M: 1400, B: 400, X: 600, Y: 800, Z: 1000 };
 
 interface ExportCase {
+  conflict?: boolean;
+  direct?: boolean;
   clips: number[];
   /** Name and seconds, in canvas order. O belongs to the first clip, M to the second and B to the last. */
   voices: Array<[string, number]>;
@@ -60,6 +86,12 @@ interface ExportCase {
 }
 
 const cases: ExportCase[] = [
+  { clips: [5, 1], voices: [['B', 4]], starts: {}, conflict: true, direct: true },
+  { clips: [5, 1], voices: [['O', 1], ['X', 1], ['B', 4]], starts: { O: 0 }, conflict: true, direct: true },
+  { clips: [3, 2, 4], voices: [['O', 1.6], ['M', 1], ['B', 2.4], ['X', 2.6]], starts: { O: 0, M: 3, X: 4, B: 6.6 }, direct: true },
+  { clips: [3, 2, 4], voices: [['B', 2.5], ['X', 2.6], ['M', 0.9], ['O', 1.6]], starts: { O: 0, M: 3, X: 3.9, B: 6.5 }, direct: true },
+  { clips: [1, 2, 2], voices: [['B', 1], ['M', 1], ['O', 0.8]], starts: { O: 0, M: 1, B: 3 }, captions: [[0, 1]], opening: [0, 0.8], direct: true },
+  { clips: [2, 2, 2], voices: [['M', 2.8], ['O', 0.8], ['B', 1.2]], starts: { O: 0, M: 2, B: 4.8 }, replacement: [4.8, 6], direct: true },
   // B can wait and still finish in its clip. The first two waits are below 500 ms. In the last two, B waits
   // for longer than the narration that this saves.
   ...([[3, 4, 3.2, 3.4], [3, 4, 3.2, 3.49], [3, 4, 3.2, 3.51], [3, 4, 3.2, 3.6], [2, 4, 1.9, 3.6], [3, 6, 2.9, 5.8]])
@@ -132,10 +164,10 @@ const cases: ExportCase[] = [
   { clips: [5, 5, 5], voices: [['M', 4.1], ['O', 6], ['B', 0.8]], starts: { O: 0, M: 5, B: 10 }, storyboard: { O: 0, M: 6, B: 10.1 }, replacement: [10, 10.8], plays: { O: 5 } },
 ];
 
-for (const { clips, voices, starts, storyboard, plays, captions, opening, other, overflow, replacement } of cases) {
+for (const { clips, voices, starts, storyboard, plays, captions, opening, other, overflow, replacement, conflict, direct } of cases) {
   const total = clips.reduce((sum, sec) => sum + sec, 0);
   const last = clips.length - 1;
-  test(`#940: ZIP export of ${clips.join('s+')}s clips plays ${voices.map(([id, sec]) => `${id} ${sec}s`).join(', ')} ${captions ? `with captions at ${captions.map(cue => cue.join('–')).join(', ')} s${other ? ` and another speaker's at ${other.join('–')} s` : ''}` : replacement ? 'with replacement subtitles' : 'in full'}`, async t => {
+  test(`#940: ZIP export of ${clips.join('s+')}s clips ${conflict ? 'rejects' : 'plays'} ${voices.map(([id, sec]) => `${id} ${sec}s`).join(', ')} ${captions ? `with captions at ${captions.map(cue => cue.join('–')).join(', ')} s${other ? ` and another speaker's at ${other.join('–')} s` : ''}` : replacement ? 'with replacement subtitles' : conflict ? 'before rendering' : 'in full'}`, async t => {
     const root = await mkdtemp(path.join(os.tmpdir(), 'editor-voice-order-'));
     const server = await createServer({
       projectsDir: path.join(root, 'projects'),
@@ -188,7 +220,7 @@ for (const { clips, voices, starts, storyboard, plays, captions, opening, other,
       inputs.push(await media(`clip-${i}`, 100 * (i + 1), 'video', await readFile(file), sec));
     }
     for (const [i, [id, sec]] of voices.entries()) inputs.push(await media(id, 100 * (i + 1), 'audio', makeToneWav(HZ[id], sec), sec));
-    await server.store.updateCanvas(project.id, canvas.id, {
+    const original = await server.store.updateCanvas(project.id, canvas.id, {
       nodes: [...inputs, { id: 'editor', type: 'editor', position: { x: 900, y: 0 }, data: { label: 'Editor', nodeType: 'editor', status: 'idle', width: 160, height: 90, aspectRatio: '16:9' } }],
       edges: inputs.map(({ id }) => ({ id: `e-${id}`, source: id, target: 'editor' })),
     });
@@ -198,6 +230,7 @@ for (const { clips, voices, starts, storyboard, plays, captions, opening, other,
     const imported = await importCanvasFromZip(server.store, target.id, buffer);
     const stitchAll = canvasSources(imported.nodes, true, imported.edges);
     const requests = {
+      ...(direct ? { direct: { nodeId: 'editor' } } : {}),
       editor: { nodeId: imported.nodes.find(node => node.type === 'editor')!.id },
       storyboard: { clipPaths: stitchAll.sources.map(a => a.relativePath), audioPaths: stitchAll.audioAssets.map(a => a.relativePath) },
     };
@@ -208,14 +241,28 @@ for (const { clips, voices, starts, storyboard, plays, captions, opening, other,
       { subtitlesSrt: `1\n${replacement.map(time).join(' --> ')}\nCaption B\n` },
     ] : [{}];
     for (const [route, body] of Object.entries(requests)) for (const subtitles of formats) {
-      const res = await server.app.request(`/api/projects/${target.id}/canvases/${imported.id}/stitch?wait=1`, {
+      const [projectId, canvasId] = route === 'direct' ? [project.id, original.id] : [target.id, imported.id];
+      const res = await server.app.request(`/api/projects/${projectId}/canvases/${canvasId}/stitch?wait=1`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ generateSrt: true, resolution: '720p', ...body, ...subtitles }),
       });
       const payload = await res.json() as { asset?: AssetRef };
+      if (conflict) {
+        assert.equal(res.status, 400, route);
+        assert.match(JSON.stringify(payload), /voiceover.*final clip/i);
+        assert.equal(payload.asset, undefined);
+        if (route === 'direct') {
+          const muted = await server.app.request(`/api/projects/${projectId}/canvases/${canvasId}/stitch?wait=1`, {
+            method: 'POST', headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ ...body, audioPaths: [], resolution: '720p' }),
+          });
+          assert.equal(muted.status, 200, await muted.text());
+        }
+        continue;
+      }
       assert.equal(res.status, 200, JSON.stringify(payload));
-      const output = path.join((await server.store.getProject(target.id))!.rootDir, payload.asset!.relativePath);
+      const output = path.join((await server.store.getProject(projectId))!.rootDir, payload.asset!.relativePath);
       const { stdout: srt } = await exec('ffmpeg', ['-v', 'error', '-i', output, '-map', '0:s:0', '-f', 'srt', '-']);
       const { stdout: pcm } = await exec('ffmpeg', ['-v', 'error', '-i', output, '-vn', '-ar', '8000', '-ac', '1', '-f', 's16le', '-'], { encoding: 'buffer' });
 

@@ -128,11 +128,15 @@ function formatSrtTimestamp(seconds: number): string {
 }
 
 export function buildSrtFromCues(cues: SubtitleCue[]): string {
+  return serializeSrt(cues, 0.5);
+}
+
+function serializeSrt(cues: SubtitleCue[], minimumSec: number): string {
   return cues
     .filter((c) => c.text && c.text.trim().length > 0)
     .map((cue, idx) => {
       const start = formatSrtTimestamp(cue.startSec);
-      const end = formatSrtTimestamp(Math.max(cue.startSec + 0.5, cue.endSec));
+      const end = formatSrtTimestamp(Math.max(cue.startSec + minimumSec, cue.endSec));
       return `${idx + 1}\n${start} --> ${end}\n${cue.text.trim().split(/\r\n?|\n/).filter((line) => line.trim()).join('\n')}\n`;
     })
     .join('\n');
@@ -146,15 +150,12 @@ export function buildSrtFromShots(
   let cursor = 0;
   for (let i = 0; i < shots.length; i++) {
     const shot = shots[i];
-    const dur = Math.max(
-      0.5,
-      clipDurations[i] ?? shot.durationSec ?? 5,
-    );
+    const dur = clipDurations[i] > 0 ? clipDurations[i] : Math.max(0.5, shot.durationSec ?? 5);
     if (shot.lines) {
       for (const line of shot.lines) {
-        const start = Math.max(0, line.startSec);
-        const end = Math.min(dur, line.endSec);
-        if (end > start && line.text.trim()) cues.push({ startSec: cursor + start, endSec: cursor + end, text: line.text.trim() });
+        const startSec = cursor + Math.max(0, line.startSec);
+        const endSec = cursor + Math.min(dur, line.endSec);
+        if (Math.round(endSec * 1000) > Math.round(startSec * 1000)) cues.push({ startSec, endSec, text: line.text });
       }
       cursor += dur;
       continue;
@@ -162,15 +163,13 @@ export function buildSrtFromShots(
     const fallback = shot.subtitleSource === 'dialogue' ? '' : shot.scene;
     const text = (shot.dialogue || fallback || '').trim();
     if (text) {
-      cues.push({
-        startSec: cursor,
-        endSec: cursor + Math.max(0.8, dur - 0.15),
-        text,
-      });
+      const endSec = cursor + Math.min(dur, Math.max(0.8, dur - 0.15));
+      cues.push({ startSec: cursor, endSec, text });
     }
     cursor += dur;
   }
-  return buildSrtFromCues(cues);
+  // Timed dialogue can be as short as 350 ms. Padding it can cross the next line or cut.
+  return serializeSrt(cues, 0);
 }
 
 export async function buildEditorSrt(
@@ -185,7 +184,7 @@ export async function buildEditorSrt(
   const durs: number[] = [];
   for (const [i, c] of clips.entries()) {
     signal?.throwIfAborted();
-    if (IMAGE_EXTENSIONS.has(path.extname(c.path).toLowerCase())) { durs.push(c.durationSec && c.durationSec > 0 ? c.durationSec : 3); continue; }
+    if (IMAGE_EXTENSIONS.has(path.extname(c.path).toLowerCase())) { durs.push(Math.max(0.5, c.durationSec && c.durationSec > 0 ? c.durationSec : 3)); continue; }
     const f = path.resolve(c.path);
     let p = sourceProbes.get(f);
     if (!p) {

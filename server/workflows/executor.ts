@@ -978,7 +978,7 @@ export class WorkflowExecutor {
   private async collectUpstreamInputs(
     project: ProjectMetadata, canvas: CanvasDocument, node: CanvasNode,
     plannedUpstreamNodeIds?: ReadonlySet<string>, canAccessProject?: ProjectAccess,
-    signal?: AbortSignal, model?: ModelDescriptor, branch?: BranchPreflight, keepClipAudioOverride?: boolean, fpsOverride?: number, replacesCaptions = false,
+    signal?: AbortSignal, model?: ModelDescriptor, branch?: BranchPreflight, keepClipAudioOverride?: boolean, fpsOverride?: number, replacesCaptions = false, skipAudioTiming = false,
   ): Promise<{
     promptParts: string[];
     shots: EditorShot[];
@@ -1360,7 +1360,7 @@ export class WorkflowExecutor {
 
     const timing = { keepClipAudio: keepClipAudioOverride ?? node.data.keepClipAudio, fps: fpsOverride ?? node.data.fps };
     const alignedAudioTracks =
-      rawAudioTracks.length > 0 && !plannedUpstreamNodeIds && canonicalizeVideoMode(node.data.mode) !== 'reference-to-video'
+      !skipAudioTiming && rawAudioTracks.length > 0 && !plannedUpstreamNodeIds && canonicalizeVideoMode(node.data.mode) !== 'reference-to-video'
         ? await ffmpegMedia.alignSequentialAudioTracks(clipsForTiming, await orderIndexedVoiceovers(rawAudioTracks, clipsForTiming, signal, timing, replacesCaptions ? null : shots, false), signal, timing)
         : rawAudioTracks;
     const audioTracks = [...alignedAudioTracks, ...plannedAudioTracks];
@@ -1401,7 +1401,7 @@ export class WorkflowExecutor {
 
   async resolveEditorStitchInputs(
     project: ProjectMetadata, canvas: CanvasDocument, editorNodeId: string,
-    signal?: AbortSignal, canAccessProject?: ProjectAccess, keepClipAudioOverride?: boolean, fpsOverride?: number, replacesCaptions?: boolean,
+    signal?: AbortSignal, canAccessProject?: ProjectAccess, keepClipAudioOverride?: boolean, fpsOverride?: number, replacesCaptions?: boolean, skipAudioTiming?: boolean,
   ): Promise<{
     editorNode: CanvasNode;
     clips: Array<{ path: string; durationSec?: number }>;
@@ -1412,7 +1412,7 @@ export class WorkflowExecutor {
     if (!editorNode) {
       throw new NodeValidationError(`Node not found: ${editorNodeId}`);
     }
-    const upstream = await this.collectUpstreamInputs(project, canvas, editorNode, undefined, canAccessProject, signal, undefined, undefined, keepClipAudioOverride, fpsOverride, replacesCaptions);
+    const upstream = await this.collectUpstreamInputs(project, canvas, editorNode, undefined, canAccessProject, signal, undefined, undefined, keepClipAudioOverride, fpsOverride, replacesCaptions, skipAudioTiming);
     if (upstream.unreadyUpstreamVideoNodes.length > 0) {
       const labels = upstream.unreadyUpstreamVideoNodes.map((u) => `「${u.label}」`).join('、');
       throw new NodeValidationError(

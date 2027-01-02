@@ -1,3 +1,4 @@
+import { NodeValidationError } from '../../shared/node-validation.ts';
 import type { StitchOrderableAudioTrack } from '../../shared/stitch-sources.ts';
 import type { CanvasDocument, ScriptShot } from '../../shared/types.ts';
 import { clipBounds } from '../media/clip-timing.ts';
@@ -228,11 +229,20 @@ function mayReplace<T extends VoiceoverLine>(next: VoiceoverPlan<T>, base: Voice
 
 const SEARCH_WORK = 100_000;
 
+function checkClipIndices(lines: VoiceoverLine[], bounds: number[]) {
+  for (const { clipIndex } of lines) {
+    if (clipIndex !== undefined && (!Number.isInteger(clipIndex) || clipIndex < 0 || clipIndex >= bounds.length - 1)) {
+      throw new NodeValidationError('Invalid voiceover clip index.');
+    }
+  }
+}
+
 /**
  * Start of each recording, in playing order. `lines` is the canvas order. It stays unless `mayReplace` allows
  * a better way to interleave standalone narration with the dialogue, which is then sorted by clip.
  */
 export function planVoiceovers<T extends VoiceoverLine>(lines: T[], bounds: number[]): Array<Placed<T>> {
+  checkClipIndices(lines, bounds);
   const { lines: played } = playInOrder(lines, bounds, false);
   const source = new Map(lines.map((line): [VoiceoverLine, T] => {
     const { start, lost } = played.get(line)!;
@@ -283,7 +293,53 @@ function placeLines<T extends VoiceoverLine>(lines: T[], bounds: number[], fixed
     const nearer = best.lost + best.late - now.lost - now.late;
     if (now.unheard < best.unheard || nearer > 50 || (nearer >= 0 && best.lost - now.lost > 50)) best = now;
   }
+  // A full canvas order can still push a middle line into the next picture.
+  const outsideClip = best.plan.some(([line, start]) =>
+    line.clipIndex !== undefined && start + line.ms > bounds[line.clipIndex + 1]);
+  if (lines.some(line => line.clipIndex === undefined) && (best.narration > 50 || outsideClip)) {
+    const full = packComplete(lines, bounds, fixed);
+    if (full) return full;
+  }
   return best.plan;
+}
+
+// Try the earliest possible start for each interleaving before sacrificing narration.
+// Dialogue stays in picture order. Automatic captions can give up their 150 ms
+// margin at the cut, but manually timed speech must fit its own cue.
+function packComplete<T extends VoiceoverLine>(lines: T[], bounds: number[], fixed?: Map<T, number>): Array<Placed<T>> | undefined {
+  const end = bounds.at(-1)!;
+  if (lines.reduce((sum, line) => sum + line.ms, 0) > end) return;
+  const dialogue = lines.filter(line => line.clipIndex !== undefined || fixed?.has(line));
+  const competing = dialogue.filter(line => line.clipIndex !== undefined).length > 1;
+  const due = (line: T) => fixed?.get(line) ?? dueAt(line, bounds);
+  dialogue.sort((a, b) => due(a) - due(b));
+  const narration = lines.filter(line => line.clipIndex === undefined && !fixed?.has(line));
+  const plan: Array<Placed<T>> = [];
+  let work = SEARCH_WORK;
+  const fit = (free: number, next: number, remaining: T[]): boolean => {
+    if (plan.length === lines.length) return true;
+    if ((work -= lines.length) < 0) return false;
+    const line = dialogue[next];
+    if (line) {
+      const start = Math.max(free, due(line));
+      const stop = start + line.ms;
+      if (fixed?.has(line) && start !== due(line)) return false;
+      if (line.clipIndex !== undefined && (stop > bounds[line.clipIndex + 1] || offCue(line, start, 0, bounds))) return false;
+      if (!competing && line.clipIndex !== undefined && start > due(line) && stop > captionEnd(line, bounds)) return false;
+      if (stop > end) return false;
+      plan.push([line, start]);
+      if (fit(stop, next + 1, remaining)) return true;
+      plan.pop();
+    }
+    for (const [i, voice] of remaining.entries()) {
+      if (work < 0 || free + voice.ms > end) return false;
+      plan.push([voice, free]);
+      if (fit(free + voice.ms, next, remaining.toSpliced(i, 1))) return true;
+      plan.pop();
+    }
+    return false;
+  };
+  return fit(0, 0, narration) ? plan : undefined;
 }
 
 type Wait = 'never' | 'in clip' | 'any' | 'captioned in clip' | 'captioned';
@@ -408,9 +464,10 @@ function shareGaps<T extends VoiceoverLine>(placed: Array<[T, number, number]>, 
  * Schedule for subtitles that replace the captions. They are timed for the order of `lines` and do not say which
  * recording they belong to. So everything stays where that order puts it, except for recordings that it cuts:
  * these fill unused time. Narration that is heard in full moves only if that saves more, and dialogue only if other
- * dialogue would stay unheard.
+ * dialogue would stay unheard or a complete schedule saves clipped dialogue.
  */
 export function planReplacedCaptions<T extends VoiceoverLine>(lines: T[], bounds: number[]): Array<Placed<T>> | undefined {
+  checkClipIndices(lines, bounds);
   const current = playInOrder(lines, bounds, false);
   if (current.lost <= 50) return undefined;
   const heard = [...current.lines].filter(([, { lost }]) => !lost).map(([line, { start }]): [T, number] => [line, start]);
@@ -424,7 +481,13 @@ export function planReplacedCaptions<T extends VoiceoverLine>(lines: T[], bounds
   const kept = search(heard);
   const moved = kept.lost > 50 ? search(heard.filter(([line]) => line.clipIndex !== undefined)) : kept;
   const best = kept.lost - moved.lost > 50 ? moved : kept;
-  const freed = best.unheard.some(line => line.clipIndex !== undefined) ? search([]) : best;
+  if (best.lost <= 50) return best.plan;
+  const clippedDialogue = best.plan.some(([line, start, plays = line.ms]) =>
+    line.clipIndex !== undefined && (plays < line.ms || start + plays > bounds.at(-1)!));
+  if (!clippedDialogue) return best.plan;
+  const freed = search([]);
+  if (freed.lost === 0) return freed.plan;
+  if (!best.unheard.some(line => line.clipIndex !== undefined)) return best.plan;
   return freed.unheard.length < best.unheard.length && freed.lost < best.lost ? freed.plan : best.plan;
 }
 
@@ -526,7 +589,7 @@ export async function orderIndexedVoiceovers<
 ): Promise<T[]> {
   const pending = tracks.filter(track => track.role === 'voiceover' && track.startSec === undefined);
   const bound = pending.filter(track => track.clipIndex !== undefined);
-  if (pending.length < 2 || !bound.length) return tracks;
+  if (!bound.length || (pending.length === 1 && bound[0].clipIndex !== clips.length - 1)) return tracks;
 
   if (byClip) bound.sort((a, b) => a.clipIndex! - b.clipIndex!);
   let planned = pending.map(track => track.clipIndex === undefined ? track : bound.shift()!);
@@ -540,6 +603,9 @@ export async function orderIndexedVoiceovers<
       // fail-open: like alignment, assume 3 s for a recording that cannot be measured
       const probe = await probeMedia(track.path, signal).catch(() => undefined);
       const { clipIndex } = track;
+      if (clipIndex === clips.length - 1 && probe && probe.durationSec > bounds[clipIndex + 1] - bounds[clipIndex] + 0.05) {
+        throw new NodeValidationError('The voiceover is longer than the final clip. Extend the clip or shorten the recording before exporting.');
+      }
       const cues = clipIndex === undefined ? [] : manualCues(shots?.[clipIndex], cuts[clipIndex + 1] - cuts[clipIndex]);
       lines.push({
         track, clipIndex, ms: Math.round((probe?.durationSec || 3) * 1000),
@@ -547,6 +613,7 @@ export async function orderIndexedVoiceovers<
       });
     }
     signal?.throwIfAborted();
+    if (pending.length === 1) return tracks;
     const plan = shots ? planVoiceovers(lines, cuts) : planReplacedCaptions(lines, cuts);
     planned = plan?.map(([{ track, ms }, start, plays]) => ({
       ...track, startSec: start / 1000, scheduledEndSec: (start + (plays ?? Math.max(500, ms))) / 1000,
@@ -561,6 +628,9 @@ export async function orderStoryboardAudio<T extends StitchOrderableAudioTrack &
   tracks: T[], clips: StitchClipInput[], signal?: AbortSignal, timing?: { keepClipAudio?: boolean; fps?: number }, shots?: EditorShot[] | null,
 ): Promise<T[]> {
   if (!tracks.some(track => track.overflowOrder !== undefined)) return orderIndexedVoiceovers(tracks, clips, signal, timing, shots);
+  // Overflow has its own ordering, but the final dialogue still has to fit.
+  const closing = tracks.filter(track => track.clipIndex === clips.length - 1);
+  if (closing.length) await orderIndexedVoiceovers(closing, clips, signal, timing, shots);
   const { orderStitchAudioTracks } = await import('../../shared/stitch-sources.ts');
   return orderStitchAudioTracks(tracks);
 }
