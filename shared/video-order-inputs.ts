@@ -12,6 +12,8 @@ declare module './types.ts' {
   interface VideoOrder {
     /** Request settings at submission. See `videoOrderInputKey`. */
     inputKey?: string;
+    /** Full run-review input fingerprint at submission for post-recovery reuse and stale clearing. */
+    inputFingerprint?: string;
     /** Job ID of a new order the user confirmed while this one was still unconfirmed.
      * This order stays recoverable, but runs no longer check it and its video
      * does not replace the newer result. */

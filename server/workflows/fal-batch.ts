@@ -31,6 +31,22 @@ function collectBatch(orders: VideoOrder[], n: CanvasNode, limit: number, partia
   return { refs, done, maxIdx };
 }
 
+function sameFalInputKey(o: VideoOrder, inputKey: string): boolean {
+  if (o.inputKey === inputKey) return true;
+  if (!o.inputKey) return false;
+  try {
+    const a = JSON.parse(o.inputKey) as unknown[], b = JSON.parse(inputKey) as unknown[];
+    if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
+    if (JSON.stringify(a.slice(1)) !== JSON.stringify(b.slice(1))) return false;
+    const orderModel = (a[0] as string) || o.take.modelId?.trim().replace(/^opendesign:/i, '').toLowerCase() || '';
+    const nextModel = (b[0] as string) || '';
+    return !nextModel || nextModel === orderModel;
+  } catch {
+    // fail-open: non-JSON legacy input keys fall back to exact string comparison above
+    return false;
+  }
+}
+
 export function falResumeState(
   p: ProjectMetadata, n: CanvasNode, cId: string, inputKey: string, prompt: string, count: number, sup?: VideoOrder,
 ): FalBatchResume | undefined {
@@ -38,7 +54,7 @@ export function falResumeState(
   const orders = p.videoOrders?.filter(o => o.canvasId === cId && o.nodeId === n.id && o.fal);
   if (!orders?.length) return;
   const a = sup ?? orders.findLast(o => !(!o.taskId && o.status === 'failed'));
-  if (!a?.fal || (!sup && a.supersededBy) || a.fal.total !== count || a.inputKey !== inputKey || a.take.prompt !== prompt ||
+  if (!a?.fal || (!sup && a.supersededBy) || a.fal.total !== count || !sameFalInputKey(a, inputKey) || a.take.prompt !== prompt ||
       (n.data.providerId && a.compatible?.providerId && n.data.providerId !== a.compatible.providerId)) return;
   const skip = new Set<string>();
   for (let cur = sup; cur && !skip.has(cur.id); cur = cur.fal?.replaces ? orders.find(o => o.id === cur!.fal!.replaces) : undefined) skip.add(cur.id);
@@ -67,9 +83,9 @@ export function canContinueFal(
   o: VideoOrder, switched: boolean, count: number, prompt?: string, key?: string, pid?: string,
 ): boolean {
   return Boolean(
-    isPartialFal(o) && o.status !== 'failed' && !switched && o.fal!.total === count &&
+    isPartialFal(o) && o.status !== 'failed' && (!switched || (key !== undefined && sameFalInputKey(o, key))) && o.fal!.total === count &&
     (prompt === undefined || o.take.prompt === prompt) &&
-    (key === undefined || o.inputKey === key) &&
+    (key === undefined || sameFalInputKey(o, key)) &&
     (!pid || !o.compatible?.providerId || pid === o.compatible.providerId),
   );
 }

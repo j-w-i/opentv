@@ -8,7 +8,7 @@ import { classifyNodeStatusPatch, finishUnstartedJob, retainOrderState, settledI
 import { inputImageMessage, inputImageCode } from '../../shared/content-policy.ts';
 import { imageInputSnapshot, sameImageInputs } from '../../shared/rejected-image.ts';
 import type { ReferenceReview } from '../../shared/video-references.ts';
-import { referencePlan, withReferenceDependencies } from '../../shared/canvas-inputs.ts';
+import { referencePlan, splitImageReferences, withReferenceDependencies } from '../../shared/canvas-inputs.ts';
 import { usesRunway } from '../../shared/runway.ts';
 import { imageAspectRatio } from '../../shared/image-ratios.ts';
 import { imageOrigin, plannedInputPaths, resolveEditInputs, type ImageEditInputs } from './image-inputs.ts';
@@ -32,10 +32,10 @@ import { captureEnding, filmSequence, noteEnding, priorState, productionSequence
 import type { TakeReviewer } from '../remake/take-observer.ts';
 import { reviewKeyframes, type FrameReview } from '../remake/keyframe-review.ts';
 import { ExecutionReceipt, ExecutionRevision, isGuarded, type ExecutionOptions } from './execution-guard.ts';
-import { clearFailedVideoReceipt, finishInterruptedBatch } from './receipt-protection.ts';
+import { clearFailedVideoReceipt, finishInterruptedBatch, finishRecoveredBatch } from './receipt-protection.ts';
 import { MediaNodeBusyError, MissingProviderCredentialsError, pendingVideoStopsQueue, VideoPendingError } from '../providers/errors.ts';
 import { videoConfirmation, deliveryOrder, editReplacement, isVideoEditOrder, outstandingVideoOrder, recoveringJobId, replaceableVideoOrder, restoreOnlyVideoOrder, videoOrderInputKey, videoOrderInputsChanged } from './video-orders.ts';
-import { canContinueFal, checkFalBatchReplay, falOrder, falRecovery, falReplacementChanged, falResumeState, isPartialFal, rememberFalDigests, settleFalCompletion } from './fal-batch.ts';
+import { canContinueFal, checkFalBatchReplay, falOrder, falRecovery, falReplacementChanged, falResumeState, isPartialFal, settleFalCompletion } from './fal-batch.ts';
 import { consumedMediaItems } from './consumed-media.ts';
 import { BranchPreflight, withoutBlockedBranches, withoutFailedSheets } from './blocked-branches.ts';
 import { bindExecutionProvider, requireUpscaleReview, validateBindings, validateInputMedia, type GenerationGateway, type NodeModelValidationContext } from './execution-provider.ts';
@@ -1038,14 +1038,9 @@ export class WorkflowExecutor {
   }
 
   private async collectUpstreamInputs(
-    project: ProjectMetadata,
-    canvas: CanvasDocument,
-    node: CanvasNode,
-    plannedUpstreamNodeIds?: ReadonlySet<string>,
-    canAccessProject?: ProjectAccess,
-    signal?: AbortSignal,
-    model?: ModelDescriptor,
-    branch?: BranchPreflight,
+    project: ProjectMetadata, canvas: CanvasDocument, node: CanvasNode,
+    plannedUpstreamNodeIds?: ReadonlySet<string>, canAccessProject?: ProjectAccess,
+    signal?: AbortSignal, model?: ModelDescriptor, branch?: BranchPreflight, keepClipAudioOverride?: boolean, fpsOverride?: number,
   ): Promise<{
     promptParts: string[];
     shots: EditorShot[];
@@ -1371,13 +1366,7 @@ export class WorkflowExecutor {
       if (shot.audioNodeId && index < clipsForTiming.length) audioNodeIdToClipIndex.set(shot.audioNodeId, index);
     });
 
-    const rawAudioTracks: Array<{
-      path: string;
-      role?: 'voiceover' | 'bgm' | 'sfx';
-      startSec?: number;
-      clipIndex?: number;
-      volume?: number;
-    }> = [];
+    const rawAudioTracks: Array<{ path: string; role?: 'voiceover' | 'bgm' | 'sfx'; startSec?: number; clipIndex?: number; volume?: number }> = [];
     const missingAudios: MediaInputCheckItem[] = [];
     for (const entry of audioAssets) {
       const displayLabel = entry.ref.name?.trim() || path.basename(entry.ref.relativePath);
@@ -1429,10 +1418,7 @@ export class WorkflowExecutor {
 
     const alignedAudioTracks =
       rawAudioTracks.length > 0 && !plannedUpstreamNodeIds && canonicalizeVideoMode(node.data.mode) !== 'reference-to-video'
-        ? await ffmpegMedia.alignSequentialAudioTracks(
-            clipsForTiming,
-            rawAudioTracks,
-          )
+        ? await ffmpegMedia.alignSequentialAudioTracks(clipsForTiming, rawAudioTracks, signal, { keepClipAudio: keepClipAudioOverride ?? node.data.keepClipAudio, fps: fpsOverride ?? node.data.fps })
         : rawAudioTracks;
     const audioTracks = [...alignedAudioTracks, ...plannedAudioTracks];
 
@@ -1471,28 +1457,19 @@ export class WorkflowExecutor {
   }
 
   async resolveEditorStitchInputs(
-    project: ProjectMetadata,
-    canvas: CanvasDocument,
-    editorNodeId: string,
-    signal?: AbortSignal,
-    canAccessProject?: ProjectAccess,
+    project: ProjectMetadata, canvas: CanvasDocument, editorNodeId: string,
+    signal?: AbortSignal, canAccessProject?: ProjectAccess, keepClipAudioOverride?: boolean, fpsOverride?: number,
   ): Promise<{
     editorNode: CanvasNode;
     clips: Array<{ path: string; durationSec?: number }>;
-    audioTracks: Array<{
-      path: string;
-      role?: 'voiceover' | 'bgm' | 'sfx';
-      startSec?: number;
-      clipIndex?: number;
-      volume?: number;
-    }>;
+    audioTracks: Array<{ path: string; role?: 'voiceover' | 'bgm' | 'sfx'; startSec?: number; clipIndex?: number; volume?: number }>;
     shots: EditorShot[];
   }> {
     const editorNode = canvas.nodes.find((n) => n.id === editorNodeId);
     if (!editorNode) {
       throw new NodeValidationError(`Node not found: ${editorNodeId}`);
     }
-    const upstream = await this.collectUpstreamInputs(project, canvas, editorNode, undefined, canAccessProject, signal);
+    const upstream = await this.collectUpstreamInputs(project, canvas, editorNode, undefined, canAccessProject, signal, undefined, undefined, keepClipAudioOverride, fpsOverride);
     if (upstream.unreadyUpstreamVideoNodes.length > 0) {
       const labels = upstream.unreadyUpstreamVideoNodes.map((u) => `「${u.label}」`).join('、');
       throw new NodeValidationError(
@@ -1533,15 +1510,14 @@ export class WorkflowExecutor {
     if (node.type === 'image') {
       const imageMode = normalizeImageMode(node.data.mode, node.data.model);
       // Optional lock images must not force an edit model or mask a missing direct input.
-      const direct = new Set(upstream.directImagePaths);
-      const imagePaths = imageMode === 'upscale' && !usesRunway(node.data) ? upstream.directImagePaths : [...direct];
-      const consistencyImagePaths = imageMode === 'upscale' ? [] : upstream.referenceImagePaths.filter(path => !direct.has(path));
+      const refs = splitImageReferences(upstream.directImagePaths, imageMode === 'upscale' ? [] : upstream.referenceImagePaths);
+      const imagePaths = imageMode === 'upscale' && !usesRunway(node.data) ? upstream.directImagePaths : refs.imagePaths;
       return {
         mode: node.data.mode || imageMode,
         hasReferenceImages: imagePaths.length > 0,
         imagePaths,
         ...upstream.editInputs,
-        consistencyImagePaths,
+        consistencyImagePaths: refs.consistencyImagePaths,
         missingImageInput: upstream.missingImageInput,
         aspectRatio: imageAspectRatio(node.data.aspectRatio, project.aspectRatio),
       };
@@ -1663,7 +1639,10 @@ export class WorkflowExecutor {
     const key = this.nodeExecutionKey(project.id, canvasId, nodeId);
     if ((!order.batch || !this.store.mediaBatches) && (order.status === 'saved' || order.status === 'failed')) {
       if (order.status === 'failed') await clearFailedVideoReceipt(project, order);
-      else if (!this.activeNodeJobs.has(key) && !isPartialFal(order)) await receipt.finishRecovered(order.jobId ?? order.id, order.completionDigest);
+      else if (!this.activeNodeJobs.has(key) && !isPartialFal(order) && !order.supersededBy) {
+        await receipt.finishRecovered(order.jobId ?? order.id, order.completionDigest);
+        if (order.fal) await finishRecoveredBatch(project, receipt, order);
+      }
       return { status: order.status };
     }
     if (this.activeNodeJobs.has(key)) throw new NodeValidationError('Video node busy / 视频节点正在运行');
@@ -1676,7 +1655,7 @@ export class WorkflowExecutor {
         const latest = await this.store.getProject(projectId);
         const current = latest.videoOrders?.find(o => o.id === order.id);
         if (!current || current.status === 'failed' || (current.status === 'saved' && !current.batch?.awaitingDelivery)) {
-          if (current?.batch) await finishInterruptedBatch(latest, receipt, canvasId, nodeId);
+          if (current?.batch || (current?.fal && !isPartialFal(current))) await finishRecoveredBatch(latest, receipt, current);
           return { status: current?.status };
         }
         return await this.restoreVideoOrder(latest, current, new ExecutionRevision(), canAccessProject);
@@ -1695,7 +1674,7 @@ export class WorkflowExecutor {
     const projectId = project.id;
     const receipt = new ExecutionReceipt(project.rootDir, canvasId, nodeId);
     const currentOrder = outstandingVideoOrder(project, canvasId, nodeId)?.id === order.id;
-    const { loadVideoResult, saveVideoOutputs, restoredVideoPatch, deliveredVideoTake, recordVideoOrder, videoRecovery } = await import('./media-batches.ts');
+    const { loadVideoResult, saveVideoOutputs, recoveredTakeState, restoredVideoPatch, finalizeRecoveredVideoOrder, videoRecovery } = await import('./media-batches.ts');
     const { buffer, buffers, attached, failureMessage } = await loadVideoResult(this.store, projectId, order,
       this.providers.recoverVideo.bind(this.providers), this.jobs.get(order.jobId ?? order.id)?.videoTask, !!workflow?.manual, signal, workflow?.locale);
     if (!buffer && order.status === 'failed' && currentOrder) return { ...await restoreOrderFailure(this.store, project, order,
@@ -1714,22 +1693,15 @@ export class WorkflowExecutor {
       const { outputAssets, outputMetadataSource } = attached ?? await saveVideoOutputs(this.store, projectId, canvasId, nodeId, order.take,
         (buffers ?? [buffer!]).map(buf => ({ buffer: buf, mimeType: 'video/mp4' })));
       ownAssets = outputAssets;
-      const recovery = order.fal ? falRecovery(project, order, node) : videoRecovery(project, order, node, this.store.mediaBatches);
+      const recovery = await recoveredTakeState(this.store, project, current, node, order, outputAssets,
+        order.fal ? falRecovery(project, order, node) : videoRecovery(project, order, node, this.store.mediaBatches), canAccessProject);
       canvas = await this.setNodeStatus(projectId, canvasId, nodeId,
         recovery.historyOnly ? existing => existing.data.status ?? 'idle' : 'completed',
         existing => restoredVideoPatch(existing.data, order, outputAssets, outputMetadataSource, recovery), undefined, revision);
       if (!recovery.historyOnly) canvas = (await this.propagateDownstreamStale(projectId, canvas, nodeId, '上游视频已更新', revision)).canvas;
       emitEvent({ type: 'canvas:updated', projectId, canvasId, payload: { canvas } });
     }
-    const saved = deliveredVideoTake(canvas, order, this.store.mediaBatches);
-    const keepOutput = order.batch || order.fal || (this.store.mediaBatches && order.compatible?.protocol === 'sync-lipsync');
-    const take = keepOutput && saved ? { ...saved, outputAssets: order.fal ? (ownAssets ?? saved.outputAssets) : saved.outputAssets?.slice(-1) } : order.take;
-    // The original operation stays open until the whole batch is delivered. `checkFalBatchReplay` blocks changed inputs.
-    const partialFal = isPartialFal(order);
-    const ownerJob = order.jobId ?? order.id;
-    await receipt.finishRecovered(ownerJob, partialFal ? undefined : order.completionDigest);
-    if (!partialFal && order.fal) await rememberFalDigests(project, order, receipt, ownerJob);
-    await recordVideoOrder(this.store, projectId, { ...order, status: 'saved', resultUnavailable: undefined, take });
+    await finalizeRecoveredVideoOrder(this.store, project, canvas, order, receipt, ownAssets);
     return { status: 'saved', canvas };
   }
 
@@ -2046,15 +2018,15 @@ export class WorkflowExecutor {
           const continueAfterFailure = !choice && !!order.taskId && switched && !guarded && !order.compatible;
           const adaptationPrompt = (p: ProjectMetadata, c: CanvasDocument) => state?.prompt ?? (!pending && !guarded && p.adaptationMeta &&
             p.tags?.includes('adaptation') && !options.overrides?.model && !options.overrides?.mode && this.providers.reviewVideo ? priorState(c, nodeId)?.prompt : undefined);
-          let keepFal = canContinueFal(order, switched, requestedCount);
+          const falKey = videoOrderInputKey(latest, canvas, requestedNode, Boolean(editModel));
+          let keepFal = canContinueFal(order, switched, requestedCount, undefined, falKey, effectiveNode.data.providerId);
           if (keepFal) {
             const draftIn = inputs ?? await this.prepareAndValidateNodeInputs(
               latest, canvas, effectiveNode, undefined, controller.signal, options.canAccessProject, options.referenceReviews?.get(nodeId), { trace },
             ).catch(() => undefined);
             const adaptExtra = adaptationPrompt(latest, canvas);
             keepFal = Boolean(draftIn && canContinueFal(order, switched, requestedCount,
-              adaptExtra ? `${draftIn.combinedPrompt}\n${adaptExtra}` : draftIn.combinedPrompt,
-              videoOrderInputKey(latest, canvas, requestedNode, Boolean(editModel)), effectiveNode.data.providerId));
+              adaptExtra ? `${draftIn.combinedPrompt}\n${adaptExtra}` : draftIn.combinedPrompt, falKey, effectiveNode.data.providerId));
           }
           const result = await this.restoreVideoOrder(latest, order, revision, options.canAccessProject, controller.signal,
             { jobId: preRegisteredOwned ? jobId : undefined, continueAfterFailure, manual: manualMedia, locale: options.locale });
@@ -2496,7 +2468,7 @@ export class WorkflowExecutor {
           dispatched = priorVideoTake || !this.providers.checksDispatch;
           const batchSeed = effectiveNode.data.seed !== undefined ? effectiveNode.data.seed + batchIdx : undefined;
           const orderId = batchIdx === batchCount - 1 ? jobId : `${jobId}-b${batchIdx}`;
-          const draft = { id: orderId, jobId, canvasId: canvas.id, nodeId, inputKey, imageInputs, completionDigest: guarded ? receipt.completionDigest : undefined };
+          const draft = { id: orderId, jobId, canvasId: canvas.id, nodeId, inputKey, inputFingerprint: reviewInputs ? reviewFingerprint(reviewInputs) : undefined, imageInputs, completionDigest: guarded ? receipt.completionDigest : undefined };
           const makeTake = (modelId: string): NodeTake => ({
             id: `take-${orderId}`, createdAt: startedAt, modelId, providerId: 'opendesign-account',
             prompt: combinedPrompt, aspectRatio, durationSec: resolvedTakeDurationSec, resolution: resolvedTakeResolution,
@@ -2796,10 +2768,9 @@ export class WorkflowExecutor {
 
         const adaptation = effectiveNode.id === 'adapt-editor';
         const sourceProbes = new Map<string, MediaProbeResult>();
-        const subtitlesSrt =
-          upstream.shots.length > 0
-            ? await buildEditorSrt(upstream.shots, clips, controller.signal, sourceProbes)
-            : undefined;
+        const subtitlesSrt = upstream.shots.length > 0
+          ? await buildEditorSrt(upstream.shots, clips, controller.signal, sourceProbes, { keepClipAudio: effectiveNode.data.keepClipAudio ?? true, fps: settings.fps })
+          : undefined;
 
         const stitched = await ffmpegMedia.stitchClips({
           signal: controller.signal,
